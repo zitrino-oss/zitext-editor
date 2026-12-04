@@ -215,7 +215,7 @@ describe('Explorer', () => {
         const { host } = render(explorer('/p'));
         await flush();
         const footer = host.querySelector('.file-explorer-footer') as HTMLElement;
-        expect(footer.textContent).toContain('100,000+ files');
+        expect(footer.textContent).toContain(`${(100000).toLocaleString()}+ files`);
         expect(footer.querySelector('[title]')?.getAttribute('title')).toContain('at least');
     });
 });
