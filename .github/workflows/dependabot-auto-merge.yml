@@ -9,10 +9,11 @@ name: Dependabot auto-merge
 # and GitHub Actions as bypass actors, so these PRs skip the review
 # requirement while ALL integrity/CI rules still apply to them.
 #
-# Safe use of pull_request_target: this workflow never checks out or executes
-# PR-authored code, so the elevated token cannot be hijacked by a malicious PR.
+# Uses `pull_request` (not `pull_request_target`, which GitHub blocks on public
+# repos by default). For Dependabot PRs the token gets the write permissions
+# declared below; this workflow never checks out or executes PR code.
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
@@ -20,7 +21,7 @@ permissions:
 
 jobs:
   auto-merge:
-    if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+    if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     steps:
       - name: Enable auto-merge (squash)
