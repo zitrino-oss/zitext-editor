@@ -28,6 +28,8 @@ afterEach(() => { models.splice(0).forEach(m => m.dispose()); vi.clearAllMocks()
 
 function model(text: string) {
     const m = monaco.editor.createModel(text);
+    // A single-line model takes the OS default EOL (CRLF on Windows); pin LF so results match everywhere.
+    m.setEOL(monaco.editor.EndOfLineSequence.LF);
     models.push(m);
     return m;
 }
