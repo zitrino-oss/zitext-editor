@@ -58,7 +58,7 @@ export function StatusBar({
         [statsContent],
     );
     const fileSize = useMemo(
-        () => statsContent ? encodedByteLength(statsContent, encoding) : 0,
+        () => statsContent !== undefined ? encodedByteLength(statsContent, encoding) : 0,
         [statsContent, encoding],
     );
 

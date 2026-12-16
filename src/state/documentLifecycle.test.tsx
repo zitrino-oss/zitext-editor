@@ -327,15 +327,15 @@ describe('Read-only files', () => {
 });
 
 describe('Encoding fidelity', () => {
-    it('saves a file in the encoding it was opened with, BOM included', async () => {
-        io.readFileContent.mockResolvedValueOnce({ ...readResult('a,b', 'h1'), encoding: 'UTF-8 with BOM' });
+    it.each(['UTF-8 with BOM', 'UTF-16 LE', 'UTF-16 BE'])('preserves %s when saving edits', async encoding => {
+        io.readFileContent.mockResolvedValueOnce({ ...readResult('a,b', 'h1'), encoding });
         let id: string | null = null;
         await act(async () => { id = await harness.current.fm.openFile(PATH); });
         edit(id!, 'a,b,c');
-        io.writeFileContent.mockResolvedValueOnce({ ...writeResult('a,b,c', 'h2'), encoding: 'UTF-8 with BOM' });
+        io.writeFileContent.mockResolvedValueOnce({ ...writeResult('a,b,c', 'h2'), encoding });
         await act(async () => { await harness.current.fm.saveFile(id!, undefined, { manual: true }); });
-        expect(io.writeFileContent.mock.calls[0][2]).toBe('UTF-8 with BOM');
-        expect(tab(id!)?.encoding).toBe('UTF-8 with BOM');
+        expect(io.writeFileContent.mock.calls[0][2]).toBe(encoding);
+        expect(tab(id!)?.encoding).toBe(encoding);
     });
 });
 
