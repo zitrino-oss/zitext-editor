@@ -34,6 +34,7 @@ vi.hoisted(() => {
 });
 
 import * as monaco from 'monaco-editor';
+import { initialModelText } from '../utils/initialModelText';
 import type { editor } from 'monaco-editor';
 import { FindReplaceBar } from './FindReplaceBar';
 import { CommandPalette } from './CommandPalette';
@@ -66,7 +67,7 @@ let cleanup: (() => void) | undefined;
 afterEach(() => { cleanup?.(); cleanup = undefined; });
 
 function renderBar(text: string) {
-    const model = monaco.editor.createModel(text);
+    const model = monaco.editor.createModel(initialModelText(text));
     const ed = makeEditor(model);
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -95,6 +96,14 @@ function clickButton(host: Element, title: string) {
 const count = (host: Element) => host.querySelector('.fr-count')?.textContent;
 
 describe('Find/Replace', () => {
+    it('keeps a literal leading U+FEFF when editing decoded text', () => {
+        const { model, find, replace } = renderBar('\uFEFFA');
+        type(find, 'A');
+        type(replace, 'AB');
+        press(replace, { key: 'Enter' });
+        expect(model.getValue()).toBe('\uFEFFAB');
+    });
+
     it('replaces the text where the match is now, not a stale range', () => {
         const { host, model, find, replace } = renderBar('foo bar foo');
         type(find, 'foo');

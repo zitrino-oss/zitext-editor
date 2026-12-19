@@ -3,6 +3,7 @@ import Editor, { Monaco } from '@monaco-editor/react';
 import { editor } from 'monaco-editor';
 import { copySelection, cutSelection, pasteFromClipboard } from '../utils/editorCommands';
 import { isMac } from '../utils/shortcuts';
+import { initialModelText } from '../utils/initialModelText';
 import '../monaco-config'; // Configure Monaco workers
 
 interface EditorPanelProps {
@@ -483,6 +484,9 @@ export function EditorPanel({
         }
     }
 
+    // The wrapper creates models from value on mount and defaultValue on
+    // path changes. Later updates use setValue only for read-only editors.
+    const initialText = initialModelText(content);
     return (
         <div className="editor-panel">
             <Editor
@@ -496,7 +500,8 @@ export function EditorPanel({
                 // disposed only when their tab closes (disposeModelForTab).
                 keepCurrentModel
                 language={language}
-                value={content}
+                defaultValue={initialText}
+                value={!isEditorReady || isReadOnly ? initialText : content}
                 theme={editorTheme}
                 beforeMount={handleEditorWillMount}
                 onChange={handleEditorChange}

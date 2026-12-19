@@ -41,6 +41,8 @@ export function calculateTextStats(
  * but two UTF-8 bytes, and an emoji is two units but four bytes.
  */
 export function encodedByteLength(text: string, encoding = 'UTF-8'): number {
+    // JavaScript length already counts UTF-16 code units. Include the BOM.
+    if (/^utf-16 (le|be)$/i.test(encoding)) return 2 + text.length * 2;
     // Windows-1252 stores one byte per character.
     if (encoding.toLowerCase() === 'windows-1252') return text.length;
     let bytes = 0;
