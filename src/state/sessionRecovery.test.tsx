@@ -15,6 +15,7 @@ const env = vi.hoisted(() => ({
     invoked: [] as string[],
     files: new Map<string, string>(),
     readErrors: new Map<string, string>(),
+    readDelays: new Map<string, number>(),
     listeners: new Map<string, () => void>(),
     showWarning: vi.fn(),
     showError: vi.fn(),
@@ -46,6 +47,8 @@ vi.mock('../utils/fileOperations', async (importOriginal) => {
     return {
         ...actual,
         readFileContent: vi.fn(async (path: string): Promise<FileReadResult> => {
+            const delay = env.readDelays.get(path);
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
             const failure = env.readErrors.get(path);
             if (failure) throw new Error(failure);
             const content = env.files.get(path);
@@ -108,6 +111,7 @@ beforeEach(() => {
     env.invoked.length = 0;
     env.files.clear();
     env.readErrors.clear();
+    env.readDelays.clear();
     env.listeners.clear();
     env.showWarning.mockClear();
     env.showError.mockClear();
@@ -198,6 +202,18 @@ describe('Startup handoff', () => {
         const { invoke } = await import('@tauri-apps/api/core');
         expect(invoke).toHaveBeenCalledWith('signal_tab_closed', { path: '/project/missing.txt' });
         expect(invoke).not.toHaveBeenCalledWith('signal_tab_closed', { path: '/project/ok.txt' });
+    });
+
+    it('opens launch files in the order given, even when a later one reads faster', async () => {
+        for (const name of ['one', 'two', 'three']) env.files.set(`/project/${name}.txt`, name);
+        // The first file is slowest to read, the last fastest.
+        env.readDelays.set('/project/one.txt', 90);
+        env.readDelays.set('/project/two.txt', 45);
+        env.commands.set('get_last_session', []);
+        env.commands.set('get_startup_args', ['/project/one.txt', '/project/two.txt', '/project/three.txt']);
+        await start();
+
+        expect(state.current.tabs.map(t => t.title)).toEqual(['one.txt', 'two.txt', 'three.txt']);
     });
 });
 
