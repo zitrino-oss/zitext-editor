@@ -1467,13 +1467,22 @@ function App() {
 
             // Files and folders from outside the app first: until these exist,
             // startup waits instead of collecting (see utils/openRequests).
-            await l('open-file', async (event: unknown) => {
+            //
+            // Opened one at a time, in the order they arrive. Several files
+            // handed over at once (selected in Explorer, a second launch) come
+            // as one event each, in order; opened concurrently, each tab was
+            // added when its read finished, so the tabs came out jumbled.
+            let openQueue: Promise<void> = Promise.resolve();
+            await l('open-file', (event: unknown) => {
                 const path = (event as { payload: string }).payload;
-                try {
-                    await handlersRef.current?.openRequestedFile(path);
-                } catch (error) {
-                    errorService.showError('Failed to open file', error as Error);
-                }
+                openQueue = openQueue.then(async () => {
+                    try {
+                        await handlersRef.current?.openRequestedFile(path);
+                    } catch (error) {
+                        errorService.showError('Failed to open file', error as Error);
+                    }
+                });
+                return openQueue;
             });
 
             await l('open-folder', async (event: unknown) => {

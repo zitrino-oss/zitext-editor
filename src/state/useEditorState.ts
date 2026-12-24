@@ -263,16 +263,16 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                 await restoreDiskEntries(session.filter(f => !f.is_untitled), pathToTabId);
             }
 
-            // Priority 2: Open startup files (parallel)
-            if (startupFiles.length > 0) {
-                const results = await Promise.allSettled(
-                    startupFiles.map(path => openRequestedFile(path, true))
-                );
-                results.forEach((result, idx) => {
-                    if (result.status === 'fulfilled' && result.value) {
-                        pathToTabId.set(startupFiles[idx], result.value);
-                    }
-                });
+            // Priority 2: Open startup files, one at a time so their tabs come
+            // out in the order given. Opened in parallel, each tab was added
+            // when its read finished and the order was jumbled.
+            for (const path of startupFiles) {
+                try {
+                    const tabId = await openRequestedFile(path, true);
+                    if (tabId) pathToTabId.set(path, tabId);
+                } catch (error) {
+                    console.error('Failed to open startup file:', path, error);
+                }
             }
 
             // Rebuild menu once after all files are loaded

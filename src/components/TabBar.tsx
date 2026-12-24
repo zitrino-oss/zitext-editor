@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import type { Tab } from '../types';
 import { FileIcon } from '../utils/fileIcons';
@@ -54,6 +54,27 @@ function ViewTabIcon({ kind }: { kind: ViewTab['kind'] }) {
             <line x1="5" y1="9" x2="8" y2="9" /><line x1="16" y1="13" x2="19" y2="13" />
         </svg>
     );
+}
+
+/** Space kept beside a tab scrolled into view, so it isn't flush with the edge. */
+const REVEAL_MARGIN = 24;
+/** Pixels one notch of a line-mode mouse wheel moves the tab strip. */
+const WHEEL_LINE_PX = 40;
+
+function ChevronIcon({ direction }: { direction: 'left' | 'right' | 'down' }) {
+    const d = direction === 'left' ? 'M15 6l-6 6 6 6' : direction === 'right' ? 'M9 6l6 6-6 6' : 'M6 9l6 6 6-6';
+    return (
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d={d} />
+        </svg>
+    );
+}
+
+/** The folder a file sits in, to tell same-named files apart in the tab list. */
+function parentFolder(path: string | null): string {
+    if (!path) return '';
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    return parts.length > 1 ? parts[parts.length - 2] : '';
 }
 
 interface TabItemProps {
@@ -222,7 +243,10 @@ export function TabBar({
     views = [], activeViewId = null, onViewClick, onViewClose,
 }: TabBarProps) {
     const tabBarRef = useRef<HTMLDivElement>(null);
+    const stripRef = useRef<HTMLDivElement>(null);
     const floatRef = useRef<HTMLDivElement>(null);
+    const listButtonRef = useRef<HTMLButtonElement>(null);
+    const listRef = useRef<HTMLDivElement>(null);
     const onReorderRef = useRef(onReorder);
     useEffect(() => { onReorderRef.current = onReorder; }, [onReorder]);
 
@@ -415,63 +439,258 @@ export function TabBar({
     const isDragging = draggedIndex !== null;
     const ghostTab   = isDragging ? tabs[draggedIndex!] : null;
 
+    // ---------------------------------------------------------------------------
+    // Overflow (issue #160). With many files open the tabs run past the right
+    // edge. The strip scrolls, but its scrollbar is hidden, so the bar offers
+    // arrows, a list of every open tab, vertical-wheel scrolling, and keeps the
+    // active tab in view.
+    // ---------------------------------------------------------------------------
+    const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
+    const [listPos, setListPos] = useState<{ top: number; right: number } | null>(null);
+    const overflowing = scrollEdges.left || scrollEdges.right;
+
+    const measureOverflow = useCallback(() => {
+        const el = stripRef.current;
+        if (!el) return;
+        const left = el.scrollLeft > 1;
+        const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+        // Same values → same object, so React skips the re-render.
+        setScrollEdges(prev => (prev.left === left && prev.right === right ? prev : { left, right }));
+    }, []);
+
+    // Tabs opening, closing or renaming change the content width, which no
+    // resize event reports, so measure after every render (it bails out early).
+    useLayoutEffect(measureOverflow);
+
+    useEffect(() => {
+        const el = stripRef.current;
+        if (!el) return;
+        el.addEventListener('scroll', measureOverflow, { passive: true });
+        const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureOverflow) : null;
+        ro?.observe(el);
+        return () => {
+            el.removeEventListener('scroll', measureOverflow);
+            ro?.disconnect();
+        };
+    }, [measureOverflow]);
+
+    // A plain mouse wheel only scrolls vertically, which the one-row strip
+    // ignores. Turn it into a horizontal scroll, as browsers do on their tab
+    // strips. Registered natively because React's wheel listener is passive and
+    // could not stop the page from scrolling too. Touchpad sideways swipes
+    // (deltaX) already scroll natively and are left alone.
+    useEffect(() => {
+        const el = stripRef.current;
+        if (!el) return;
+        const onWheel = (e: WheelEvent) => {
+            if (e.ctrlKey || el.scrollWidth <= el.clientWidth) return;
+            if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+            e.preventDefault();
+            const step = e.deltaMode === 1 ? e.deltaY * WHEEL_LINE_PX : e.deltaY;
+            el.scrollLeft += step;
+        };
+        el.addEventListener('wheel', onWheel, { passive: false });
+        return () => el.removeEventListener('wheel', onWheel);
+    }, []);
+
+    // Keep the active tab on screen whenever it changes — Ctrl+Tab, Ctrl+1-9,
+    // opening a file — so its name and close button are never out of reach.
+    useLayoutEffect(() => {
+        if (isDragging) return;
+        const el = stripRef.current;
+        const active = el?.querySelector<HTMLElement>('.tab.active');
+        if (!el || !active) return;
+        const strip = el.getBoundingClientRect();
+        const tab = active.getBoundingClientRect();
+        if (tab.left < strip.left) {
+            el.scrollLeft = Math.max(0, el.scrollLeft + tab.left - strip.left - REVEAL_MARGIN);
+        } else if (tab.right > strip.right) {
+            el.scrollLeft += tab.right - strip.right + REVEAL_MARGIN;
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeTabId, activeViewId, tabs.length, views.length]);
+
+    const scrollByPage = (direction: 1 | -1) => {
+        const el = stripRef.current;
+        if (!el) return;
+        const left = el.scrollLeft + direction * Math.max(el.clientWidth * 0.8, 120);
+        if (typeof el.scrollTo === 'function') el.scrollTo({ left, behavior: 'smooth' });
+        else el.scrollLeft = left;
+    };
+
+    // ----- The "all open tabs" list -------------------------------------------
+    const closeList = useCallback((refocus: boolean) => {
+        setListPos(null);
+        if (refocus) listButtonRef.current?.focus();
+    }, []);
+
+    const toggleList = () => {
+        if (listPos) { closeList(false); return; }
+        const r = listButtonRef.current?.getBoundingClientRect();
+        if (!r) return;
+        setListPos({ top: r.bottom + 4, right: Math.max(8, window.innerWidth - r.right) });
+    };
+
+    // Focus the active entry (or the first) when the list opens.
+    useEffect(() => {
+        if (!listPos) return;
+        const list = listRef.current;
+        const target = list?.querySelector<HTMLElement>('[aria-selected="true"]')
+            ?? list?.querySelector<HTMLElement>('[role="option"]');
+        target?.focus();
+        target?.scrollIntoView?.({ block: 'nearest' });
+    }, [listPos]);
+
+    // Dismiss on a click elsewhere, or when the window moves under it.
+    useEffect(() => {
+        if (!listPos) return;
+        const onDown = (e: MouseEvent) => {
+            const t = e.target as Node;
+            if (listRef.current?.contains(t) || listButtonRef.current?.contains(t)) return;
+            closeList(false);
+        };
+        const onResize = () => closeList(false);
+        document.addEventListener('mousedown', onDown);
+        window.addEventListener('resize', onResize);
+        return () => {
+            document.removeEventListener('mousedown', onDown);
+            window.removeEventListener('resize', onResize);
+        };
+    }, [listPos, closeList]);
+
+    // Nothing left to list once the tabs fit again.
+    useEffect(() => {
+        if (!overflowing && listPos) closeList(false);
+    }, [overflowing, listPos, closeList]);
+
+    const pickFromList = (kind: 'tab' | 'view', id: string) => {
+        closeList(false);
+        if (kind === 'tab') onTabClick(id);
+        else onViewClick?.(id);
+    };
+
+    const onListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
+        const current = options.indexOf(document.activeElement as HTMLElement);
+        let next: HTMLElement | undefined;
+        if (e.key === 'ArrowDown') next = options[(current + 1) % options.length];
+        else if (e.key === 'ArrowUp') next = options[(current - 1 + options.length) % options.length];
+        else if (e.key === 'Home') next = options[0];
+        else if (e.key === 'End') next = options[options.length - 1];
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeList(true); return; }
+        else if (e.key === 'Tab') { closeList(false); return; }
+        else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            (document.activeElement as HTMLElement | null)?.click();
+            return;
+        } else return;
+        e.preventDefault();
+        next?.focus();
+        next?.scrollIntoView?.({ block: 'nearest' });
+    };
+
     return (
         <>
             <div
                 className={`tab-bar${isDragging ? ' dragging' : ''}`}
                 ref={tabBarRef}
-                role="tablist"
-                aria-label="Open files"
             >
-                {tabs.map((tab, index) => (
-                    <TabItem
-                        key={tab.id}
-                        tab={tab}
-                        isActive={tab.id === activeTabId}
-                        isSource={draggedIndex === index}
-                        shift={getShift(index)}
-                        index={index}
-                        onClick={() => !isDragging && onTabClick(tab.id)}
-                        onClose={() => onTabClose(tab.id)}
-                        onMouseDown={handleMouseDown}
-                        onRename={onRename}
-                        onPinToggle={onPinToggle}
-                    />
-                ))}
-                {views.map(view => {
-                    const isActive = view.id === activeViewId;
-                    return (
-                        <div
-                            key={view.id}
-                            role="tab"
-                            aria-selected={isActive}
-                            aria-controls="editor-workspace"
-                            tabIndex={isActive ? 0 : -1}
-                            className={`tab tab-view ${isActive ? 'active' : ''}`}
-                            title={view.tooltip}
-                            onClick={() => onViewClick?.(view.id)}
-                            onKeyDown={(event) => {
-                                if (event.key === 'Enter' || event.key === ' ') {
-                                    event.preventDefault();
-                                    onViewClick?.(view.id);
-                                }
-                            }}
-                            onAuxClick={(event) => { if (event.button === 1) onViewClose?.(view.id); }}
-                        >
-                            <span className="tab-icon" aria-hidden="true"><ViewTabIcon kind={view.kind} /></span>
-                            <span className="tab-name"><span className="tab-title-text">{view.title}</span></span>
-                            <button
-                                className="tab-close"
-                                title="Close"
-                                aria-label={`Close ${view.title}`}
-                                onClick={(e) => { e.stopPropagation(); onViewClose?.(view.id); }}
+                <div
+                    className="tab-strip"
+                    ref={stripRef}
+                    role="tablist"
+                    aria-label="Open files"
+                >
+                    {tabs.map((tab, index) => (
+                        <TabItem
+                            key={tab.id}
+                            tab={tab}
+                            isActive={tab.id === activeTabId}
+                            isSource={draggedIndex === index}
+                            shift={getShift(index)}
+                            index={index}
+                            onClick={() => !isDragging && onTabClick(tab.id)}
+                            onClose={() => onTabClose(tab.id)}
+                            onMouseDown={handleMouseDown}
+                            onRename={onRename}
+                            onPinToggle={onPinToggle}
+                        />
+                    ))}
+                    {views.map(view => {
+                        const isActive = view.id === activeViewId;
+                        return (
+                            <div
+                                key={view.id}
+                                role="tab"
+                                aria-selected={isActive}
+                                aria-controls="editor-workspace"
+                                tabIndex={isActive ? 0 : -1}
+                                className={`tab tab-view ${isActive ? 'active' : ''}`}
+                                title={view.tooltip}
+                                onClick={() => onViewClick?.(view.id)}
+                                onKeyDown={(event) => {
+                                    if (event.key === 'Enter' || event.key === ' ') {
+                                        event.preventDefault();
+                                        onViewClick?.(view.id);
+                                    }
+                                }}
+                                onAuxClick={(event) => { if (event.button === 1) onViewClose?.(view.id); }}
                             >
-                                ×
+                                <span className="tab-icon" aria-hidden="true"><ViewTabIcon kind={view.kind} /></span>
+                                <span className="tab-name"><span className="tab-title-text">{view.title}</span></span>
+                                <button
+                                    className="tab-close"
+                                    title="Close"
+                                    aria-label={`Close ${view.title}`}
+                                    onClick={(e) => { e.stopPropagation(); onViewClose?.(view.id); }}
+                                >
+                                    ×
+                                </button>
+                            </div>
+                        );
+                    })}
+                    <button className="tab-new" onClick={onNewTab} title={`New File (${isMac ? '⌘N' : 'Ctrl+N'})`} aria-label="New File">+</button>
+                </div>
+
+                {overflowing && (
+                    <div className="tab-scroll-controls">
+                        <Tooltip label="Scroll Tabs Left">
+                            <button
+                                type="button"
+                                className="tab-bar-action"
+                                onClick={() => scrollByPage(-1)}
+                                disabled={!scrollEdges.left}
+                                aria-label="Scroll Tabs Left"
+                            >
+                                <ChevronIcon direction="left" />
                             </button>
-                        </div>
-                    );
-                })}
-                <button className="tab-new" onClick={onNewTab} title={`New File (${isMac ? '⌘N' : 'Ctrl+N'})`} aria-label="New File">+</button>
+                        </Tooltip>
+                        <Tooltip label="Scroll Tabs Right">
+                            <button
+                                type="button"
+                                className="tab-bar-action"
+                                onClick={() => scrollByPage(1)}
+                                disabled={!scrollEdges.right}
+                                aria-label="Scroll Tabs Right"
+                            >
+                                <ChevronIcon direction="right" />
+                            </button>
+                        </Tooltip>
+                        <Tooltip label="List All Tabs">
+                            <button
+                                ref={listButtonRef}
+                                type="button"
+                                className={`tab-bar-action${listPos ? ' active' : ''}`}
+                                onClick={toggleList}
+                                aria-label="List All Tabs"
+                                aria-haspopup="listbox"
+                                aria-expanded={!!listPos}
+                            >
+                                <ChevronIcon direction="down" />
+                            </button>
+                        </Tooltip>
+                    </div>
+                )}
 
                 <div className="tab-bar-actions">
                     {/* aria-label rather than title: the buttons are icon-only, so
@@ -530,6 +749,58 @@ export function TabBar({
                         {ghostTab.isDirty && <span className="dirty-indicator">●</span>}
                         <span className="tab-title-text">{ghostTab.title}</span>
                     </span>
+                </div>,
+                document.querySelector('.app') ?? document.body,
+            )}
+
+            {/* Portalled for the same reasons as the ghost: .tab-bar clips its
+                overflow, and .app carries the theme variables. */}
+            {listPos && createPortal(
+                <div
+                    ref={listRef}
+                    className="tab-list"
+                    role="listbox"
+                    aria-label="All open tabs"
+                    style={{ top: listPos.top, right: listPos.right }}
+                    onKeyDown={onListKeyDown}
+                >
+                    {tabs.map(tab => {
+                        const selected = tab.id === activeTabId;
+                        const folder = parentFolder(tab.path);
+                        return (
+                            <div
+                                key={tab.id}
+                                role="option"
+                                tabIndex={-1}
+                                aria-selected={selected}
+                                className={`tab-list-item${selected ? ' active' : ''}`}
+                                title={tab.path || tab.title}
+                                onClick={() => pickFromList('tab', tab.id)}
+                            >
+                                <span className="tab-icon" aria-hidden="true"><FileIcon name={tab.title} /></span>
+                                <span className="tab-list-name">{tab.title}</span>
+                                {folder && <span className="tab-list-folder">{folder}</span>}
+                                {tab.isDirty && <span className="dirty-indicator" title="Unsaved changes" />}
+                            </div>
+                        );
+                    })}
+                    {views.map(view => {
+                        const selected = view.id === activeViewId;
+                        return (
+                            <div
+                                key={view.id}
+                                role="option"
+                                tabIndex={-1}
+                                aria-selected={selected}
+                                className={`tab-list-item${selected ? ' active' : ''}`}
+                                title={view.tooltip}
+                                onClick={() => pickFromList('view', view.id)}
+                            >
+                                <span className="tab-icon" aria-hidden="true"><ViewTabIcon kind={view.kind} /></span>
+                                <span className="tab-list-name">{view.title}</span>
+                            </div>
+                        );
+                    })}
                 </div>,
                 document.querySelector('.app') ?? document.body,
             )}
