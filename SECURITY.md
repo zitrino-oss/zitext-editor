@@ -137,7 +137,7 @@ The renderer is treated as untrusted. Every command that reads, writes or lists 
 - Folders: `read_directory`, `search_in_files`, `find_files_by_name`, `count_project_files`, `set_opened_folder`
 - Large file viewer: `large_file_open` (the file) and `large_file_export` (the destination). The other `large_file_*` commands only accept the ID of a file that is already open.
 
-A path without a grant always gets the same answer, so a command can't be used to find out which files exist.
+A path without a grant gets the same answer whether or not anything exists there, although how long the answer takes can differ. A path that goes up a folder with `..` is refused, and so is a link inside an opened folder that leads outside it or nowhere.
 
 **Grants are issued at these entry points (each tied to a current user action, or to a path the user opened in a prior session):**
 
@@ -161,7 +161,7 @@ A path without a grant always gets the same answer, so a command can't be used t
 
 **Remembered paths are checked again.** A file or folder from the last session or the recent list that now leads somewhere else through a link gets no grant. It has to be opened again with File → Open.
 
-**Session restore is gated by a native prompt.** On launch, if the last session contained file-backed tabs, a native modal names the files (up to eight, then how many more) and asks whether to restore them. On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
+**Session restore is gated by a native prompt.** On launch, if the last session contained file-backed tabs, a native modal names the files and asks whether to restore them. Up to eight files have a line each. More are listed by folder with the number of files in each; if the folders don't fit either, those of the open project share one line, and the folders with the fewest files are counted on a last line without being named. Long paths show their start and end, and characters that are invisible or change the reading direction are replaced. On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
 
 **Clipboard trade-off.** Clipboard read/write permission is exposed to the main
 window because Monaco's webview paste path is unreliable on some Windows
@@ -176,25 +176,38 @@ capabilities.
 mtime/size/SHA-256 snapshot. The backend serializes writes, verifies that exact
 snapshot immediately before saving, writes through a same-directory temporary
 file, flushes it, atomically publishes it, and refuses to overwrite an external
-change. The folder is opened once and every step uses that handle, so swapping
-the folder for a link during a save can't redirect it. The new file keeps the
-owner, group, permissions and access list of the old one. Where that isn't
-possible, the document is overwritten in place instead, which a crash or power
-loss can interrupt halfway. UTF-16 and Windows-1252 documents retain their
-original encoding unless the user chooses a different format.
+change. The save replaces the very file whose content it compared: if another
+file has taken the name in the meantime, it reports a conflict. The folder is
+opened once and every step uses that handle, so swapping the folder for a link
+during a save can't redirect it. The new file keeps the owner, group,
+permissions and access list of the old one. Where that isn't possible, or the
+system refuses to replace the file, the document is overwritten in place
+instead. A crash or power loss can interrupt that halfway, so the old content
+is first written to an owner-only copy (`<name>.zitext-backup-…` beside the
+document, or in `backups` in the app config directory) that is removed when the
+save is done. A copy that an interrupted save left behind is never removed
+automatically. If the user agrees to replace a read-only file they can't write
+to, the new file never gives anyone more access than the old one did, and can
+give less. UTF-16 and Windows-1252 documents retain their original encoding
+unless the user chooses a different format.
 
 **Links in documents ask first.** Clicking a link in the Markdown preview shows
 a native prompt with the destination, with Cancel as the first button and one
 prompt at a time. Only web and email links can be opened. Web links that contain
-a user name or password are refused. Email links are shown in full, and refused
-if they are longer than 1,000 bytes, contain a fragment, whitespace, quotes,
-backslashes or backticks, or use fields other than the usual ones (to, cc, bcc,
-subject, body).
+a user name or password are refused, and so is any link with a `..` step between
+slashes after its path (Windows could take it for a local folder). Email links
+are shown in full, below a line that names every recipient (to, cc, bcc; cut
+with a mark after 200 characters). They are refused if they are longer than
+1,000 bytes, contain a fragment,
+whitespace, quotes, backslashes or backticks, use fields other than the usual
+ones (to, cc, bcc, subject, body), have a `/` or `:` in the address or a
+`//host` form, or hide separators or control characters behind percent-encoding
+in the address, the recipients or the subject.
 
 **Session data is redacted from the renderer-facing settings read.** `read_settings` (renderer-callable) returns settings with `last_session` stripped, so a compromised renderer cannot read previous-session file paths or preserved unsaved-buffer content before the user consents. `get_last_session` is the only command that returns session data, and it blocks until the restore-prompt decision. The renderer *can* re-grant a path that is already in the persisted `recent_files` list (via `grant_recent_path`, used by the in-app Recent Files list and Welcome screen), but it cannot grant an arbitrary path.
 
 **Out-of-scope paths (no grant needed):**
-- App config directory (settings, recent files, crash log) — managed by `read_settings`, `write_settings`, `save_session`, `add_recent_file`, `append_crash_log`. The renderer cannot pass arbitrary paths to these commands.
+- App config directory (settings, recent files, crash log, and `backups` for copies made by in-place saves) — managed by `read_settings`, `write_settings`, `save_session`, `add_recent_file`, `append_crash_log`. The renderer cannot pass arbitrary paths to these commands.
 - The `--wait` lock files in the system temp dir — created and cleaned up by the backend, never written based on a renderer-supplied path.
 
 **What this protects against:**
@@ -238,7 +251,9 @@ Files that look binary or contain invalid UTF-16 are refused, because saving the
 
 - Find in Files: 30 seconds
 - Reading file details: 10 seconds
-- Markdown preview: 3 seconds, in a worker, with limits on the size and nesting of the document
+- Markdown preview: 3 seconds, in a worker. The worker parses the HTML the way the window will, measures the resulting tree (elements, nesting, attributes, text) and refuses a document that would take the window too long to sanitize and lay out. The window gets HTML that parses back to exactly the measured tree
+- Regular expressions in Find and in marks: run once in a worker on the current text, with a time limit, before the editor runs them. An edit makes the check run again
+- Search in the large-file viewer: 5 seconds for each step, after which it continues from where it stopped
 
 **Purpose:** Keep a slow disk or a hostile document from hanging the application.
 
@@ -405,12 +420,13 @@ sha256sum --check ZITEXT-<version>-Linux-x64.AppImage.sha256      # Linux
 shasum -a 256 --check ZITEXT-<version>-macOS-arm64.dmg.sha256     # macOS
 ```
 
-Releases after 2.2.3 also have a build provenance attestation. It proves that this repository's release workflow produced the file, wherever it was downloaded. Check it with the [GitHub CLI](https://cli.github.com/):
+Releases after 2.2.3 also have a build provenance attestation; the release workflow publishes nothing without it. It proves that this workflow produced the file when it ran for the version tag in the command, wherever the file was downloaded. Check it with the [GitHub CLI](https://cli.github.com/) (2.68 or newer):
 
 ```bash
 gh attestation verify ZITEXT-<version>-Linux-x64.AppImage \
   --repo zitrino-oss/zitext-editor \
-  --signer-workflow zitrino-oss/zitext-editor/.github/workflows/release.yml
+  --signer-workflow zitrino-oss/zitext-editor/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
 ```
 
 In addition, the macOS disk images are signed with a Developer ID and notarized by Apple, and the Linux packages have detached GPG signatures (`.asc`). The Windows installers are signed with a self-signed certificate, which Windows doesn't recognize as a known publisher.
