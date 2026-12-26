@@ -24,11 +24,15 @@ permissions:
   contents: read
 
 jobs:
-  # ── Pre-flight audit ────────────────────────────────────────────────
-  audit:
+  # ── Dependency audit ────────────────────────────────────────────────
+  # Installs and compiles third-party code, so it must never be given a
+  # release secret. Keep it separate from the job below.
+  dependency-audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
@@ -38,8 +42,31 @@ jobs:
         with:
           toolchain: 1.94.0
 
-      - name: Install npm dependencies
-        run: npm ci
+      # The lockfile is all npm audit needs; nothing is installed.
+      - name: npm audit (production)
+        run: npm audit --audit-level=high --omit=dev --package-lock-only
+
+      # Pinned, so a release never runs a version nobody has seen before.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: cargo audit
+        working-directory: src-tauri
+        run: cargo audit
+
+  # ── Pre-flight checks ───────────────────────────────────────────────
+  # Holds the release secrets: run only this repository's own scripts and
+  # checksum-verified tools here (no npm ci, no cargo install).
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: 22
 
       - name: Verify immutable release tag, versions, and signing credentials
         env:
@@ -102,18 +129,8 @@ jobs:
             node scripts/verify-release-version.mjs "$VERSION" current-latest.json
           fi
 
-      - name: npm audit (production)
-        run: npm audit --audit-level=high --omit=dev
-
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-
-      - name: cargo audit
-        working-directory: src-tauri
-        run: cargo audit
-
   build-macos:
-    needs: audit
+    needs: [audit, dependency-audit]
     runs-on: macos-latest
     strategy:
       matrix:
@@ -293,7 +310,7 @@ jobs:
             ${{ env.SHA256_PATH }}
 
   build-windows:
-    needs: audit
+    needs: [audit, dependency-audit]
     runs-on: windows-latest
 
     steps:
@@ -481,7 +498,7 @@ jobs:
             ${{ env.EXE_SHA256_PATH }}
 
   build-linux:
-    needs: audit
+    needs: [audit, dependency-audit]
     # Pin to 22.04 so the resulting .deb links against glibc 2.35 and
     # libwebkit2gtk-4.1 versions available on Ubuntu 22.04 LTS and newer.
     # Building on ubuntu-latest (24.04) produces artifacts that fail to
