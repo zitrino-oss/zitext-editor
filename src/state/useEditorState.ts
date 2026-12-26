@@ -275,9 +275,6 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                 }
             }
 
-            // Rebuild menu once after all files are loaded
-            await rebuildNativeMenu();
-
             // Activate the desired tab directly using the tab ID we already know —
             // no timing-dependent ref/useEffect needed.
             let desiredTabId: string | null = null;
@@ -305,6 +302,9 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
         if (tabManager.getTabIds().length === 0) {
             tabManager.createNewTab();
         }
+        // The macOS menu starts without the recent files and the user's own
+        // shortcuts. Not waited for: looking the files up can take a moment.
+        void rebuildNativeMenu();
     };
     initializeEditorRef.current = initializeEditor;
 

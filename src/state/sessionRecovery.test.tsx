@@ -63,7 +63,7 @@ vi.mock('../utils/fileOperations', async (importOriginal) => {
 
 import { useEditorState } from './useEditorState';
 import { markOpenListenersReady } from '../utils/openRequests';
-import { saveSession } from '../utils/fileOperations';
+import { rebuildNativeMenu, saveSession } from '../utils/fileOperations';
 
 // App registers its open-file/open-folder listeners first; there is no App here.
 markOpenListenersReady();
@@ -186,6 +186,16 @@ describe('Launching with a file after a crash', () => {
 
         expect(state.current.tabs.filter(t => t.title === 'Untitled-1')).toHaveLength(1);
         expect(state.current.tabs.find(t => t.title === 'a.txt')?.content).toBe('a with unsaved edits');
+    });
+});
+
+describe('The macOS menu', () => {
+    it('gets the recent files at every start, also when no file is opened', async () => {
+        vi.mocked(rebuildNativeMenu).mockClear();
+        env.commands.set('get_last_session', []);
+        await start();
+        expect(state.current.tabs.map(t => t.path)).toEqual([null]);
+        expect(rebuildNativeMenu).toHaveBeenCalled();
     });
 });
 
