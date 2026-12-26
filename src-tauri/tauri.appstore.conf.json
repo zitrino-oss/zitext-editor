@@ -1,0 +1,18 @@
+{
+  "build": {
+    "beforeBuildCommand": "VITE_ZITEXT_CHANNEL=macappstore npm run build"
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ipc: https://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "category": "DeveloperTool",
+    "macOS": {
+      "exceptionDomain": null,
+      "entitlements": "entitlements.appstore.plist",
+      "infoPlist": "Info.appstore.plist"
+    }
+  }
+}

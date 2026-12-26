@@ -22,6 +22,27 @@ export interface SessionSnapshot {
     omitted: string[];
 }
 
+/** Where the user was in a tab. */
+const viewOf = (tab: Tab, activeTabId: string | null) => ({
+    cursor_line: tab.cursorLine,
+    cursor_column: tab.cursorColumn,
+    scroll_top: tab.scrollTop,
+    scroll_left: tab.scrollLeft,
+    is_active: tab.id === activeTabId,
+    ...(tab.isPinned ? { is_pinned: true } : {}),
+});
+
+/**
+ * The files that are open when the app is quit, to open them again at the next
+ * launch. Untitled documents and unsaved edits are not among them: the user
+ * was just asked about those.
+ */
+export function buildSessionAtQuit(tabs: Tab[], activeTabId: string | null): SessionFile[] {
+    return tabs
+        .flatMap(tab => (tab.path === null ? [] : [{ path: tab.path, ...viewOf(tab, activeTabId) }]))
+        .slice(0, MAX_SESSION_ENTRIES);
+}
+
 /**
  * Builds the crash-recovery snapshot for the current tabs.
  *
@@ -58,13 +79,7 @@ export function buildSessionSnapshot(tabs: Tab[], activeTabId: string | null): S
 
     const session: SessionFile[] = [];
     for (const tab of tabs) {
-        const common = {
-            cursor_line: tab.cursorLine,
-            cursor_column: tab.cursorColumn,
-            scroll_top: tab.scrollTop,
-            scroll_left: tab.scrollLeft,
-            is_active: tab.id === activeTabId,
-        };
+        const common = viewOf(tab, activeTabId);
         if (tab.path !== null) {
             if (keepContent.has(tab.id)) {
                 session.push({

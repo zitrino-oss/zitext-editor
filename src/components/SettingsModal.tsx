@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import type { Settings } from '../types';
 import { FONT_FAMILIES, UI_FONTS } from '../utils/fontOptions';
 import { MAX_FONT_SIZE, MIN_FONT_SIZE } from '../constants';
+import { APP_STORE } from '../utils/distribution';
 
 /** Appearance shown live while Settings is open; Save keeps it, Cancel drops it. */
 export type AppearancePreview = Pick<Settings, 'theme' | 'uiFont' | 'fontFamily' | 'fontSize'>;
@@ -311,6 +312,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
     const [insertSpaces, setInsertSpaces] = useState(settings.insertSpaces);
     const [formatOnSave, setFormatOnSave] = useState(settings.formatOnSave);
     const [checkForUpdates, setCheckForUpdates] = useState(settings.checkForUpdates);
+    const [reopenFiles, setReopenFiles] = useState(settings.reopenFiles);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -327,6 +329,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
         setInsertSpaces(settings.insertSpaces);
         setFormatOnSave(settings.formatOnSave);
         setCheckForUpdates(settings.checkForUpdates);
+        setReopenFiles(settings.reopenFiles);
     }, [isOpen, settings]);
 
     // Show theme, font and size changes as they are picked.
@@ -340,7 +343,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
         onSave({
             theme, fontFamily, uiFont, fontSize, wordWrap, autosave, autosaveDelay,
             showMinimap, enableColumnSelection, tabSize,
-            insertSpaces, formatOnSave, checkForUpdates,
+            insertSpaces, formatOnSave, checkForUpdates, reopenFiles,
         });
         onClose();
     };
@@ -397,6 +400,9 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
 
                         {activeTab === 'files' && (
                             <>
+                                <SectionHeader title="Startup" />
+                                <Toggle label="Reopen files from last time" description="Open the files that were open when you last quit ZITEXT" checked={reopenFiles} onChange={setReopenFiles} />
+
                                 <SectionHeader title="Saving" />
                                 <SelectRow label="Autosave" value={autosave} onChange={(v) => setAutosave(v as 'off' | 'afterDelay' | 'onFocusChange')}
                                     options={[{ value: 'off', label: 'Off' }, { value: 'afterDelay', label: 'After Delay' }, { value: 'onFocusChange', label: 'On Focus Change' }]} />
@@ -416,13 +422,21 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
                         {activeTab === 'privacy' && (
                             <>
                                 <SectionHeader title="Updates" />
-                                <Toggle label="Check for updates" description="Checks zitext.com once per session. No personal data is sent." checked={checkForUpdates} onChange={setCheckForUpdates} />
+                                {APP_STORE ? (
+                                    <InfoBlock>
+                                        <p>The {APP_STORE} keeps ZITEXT up to date.</p>
+                                    </InfoBlock>
+                                ) : (
+                                    <Toggle label="Check for updates" description="Checks zitext.com once per session. No personal data is sent." checked={checkForUpdates} onChange={setCheckForUpdates} />
+                                )}
 
                                 <SectionHeader title="Data Handling" />
                                 <InfoBlock>
                                     <p>ZITEXT does not collect telemetry, usage data, or crash reports.</p>
                                     <p>All files remain on your machine. No file content is ever sent to any server.</p>
-                                    <p>The only network request is the optional update check above.</p>
+                                    <p>{APP_STORE
+                                        ? 'ZITEXT makes no network requests.'
+                                        : 'The only network request is the optional update check above.'}</p>
                                 </InfoBlock>
                             </>
                         )}

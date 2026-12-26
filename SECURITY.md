@@ -83,7 +83,7 @@ frame-ancestors 'none'
 **Purpose:**
 - `'self'` - Allow fetch/XHR to same origin
 - `ipc:` / `https://ipc.localhost` - Tauri IPC protocol
-- `https://zitext.com` - the optional update-availability check (fetches the latest version number only)
+- `https://zitext.com` - the optional update-availability check (fetches the latest version number only). The Mac App Store build leaves this out, because the store updates the app.
 
 **Why needed:** Frontend-backend communication via Tauri's IPC system, plus the optional update check. Fonts are self-hosted (see `public/fonts.css`), so no external font/style hosts are needed.
 
@@ -150,6 +150,7 @@ A path without a grant gets the same answer whether or not anything exists there
 | In-app Recent Files list / Welcome screen click → `grant_recent_path` | Single-file grant — issued **only** if the path is already in the persisted `recent_files` list |
 | OS drag-and-drop onto the window | Single-file (or recursive folder) grant for the dropped path, issued in Rust from the native drop event |
 | Session-restore prompt at launch (Restore button) | Single-file grants for every file in the last session |
+| Files that were open at the last normal quit, opened again at startup | Single-file grants, unless **Reopen files from last time** is turned off in Settings |
 | Previously-opened folder, restored at startup | **Recursive** grant, read from the trusted settings file so the explorer can reopen the last workspace |
 | `zitext <file>` CLI arg (startup or running) | Single-file grant |
 | `zitext <folder>` CLI arg | Recursive folder grant |
@@ -161,7 +162,9 @@ A path without a grant gets the same answer whether or not anything exists there
 
 **Remembered paths are checked again.** A file or folder from the last session or the recent list that now leads somewhere else through a link gets no grant. It has to be opened again with File → Open.
 
-**Session restore is gated by a native prompt.** On launch, if the last session contained file-backed tabs, a native modal names the files and asks whether to restore them. Up to eight files have a line each. More are listed by folder with the number of files in each; if the folders don't fit either, those of the open project share one line, and the folders with the fewest files are counted on a last line without being named. Long paths show their start and end, and characters that are invisible or change the reading direction are replaced. On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
+**Session restore after a crash is gated by a native prompt.** On launch, if ZITEXT was not quit normally and the last session contained file-backed tabs, a native modal names the files and asks whether to restore them. Up to eight files have a line each. More are listed by folder with the number of files in each; if the folders don't fit either, those of the open project share one line, and the folders with the fewest files are counted on a last line without being named. Long paths show their start and end, and characters that are invisible or change the reading direction are replaced. On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
+
+**After a normal quit there is no prompt.** When the user quits, the backend stores which files are open, without any unsaved text, and marks them as closed normally. The renderer can't set the mark, and it can only name files that have a grant at that moment. Like the recent files, these can include files in the open folder that the user never opened in a tab. The same happens without a list from the renderer when macOS ends the app (Dock, logout, shutdown) and the last snapshot has no unsaved text. At the next launch the backend grants the marked files, after the same check for links as above, and removes the mark before the renderer opens them. If opening one of them brings ZITEXT down, the launch after that asks. A session with unsaved text is never restored without the prompt.
 
 **Clipboard trade-off.** Clipboard read/write permission is exposed to the main
 window because Monaco's webview paste path is unreliable on some Windows
@@ -204,21 +207,32 @@ ones (to, cc, bcc, subject, body), have a `/` or `:` in the address or a
 `//host` form, or hide separators or control characters behind percent-encoding
 in the address, the recipients or the subject.
 
-**Session data is redacted from the renderer-facing settings read.** `read_settings` (renderer-callable) returns settings with `last_session` stripped, so a compromised renderer cannot read previous-session file paths or preserved unsaved-buffer content before the user consents. `get_last_session` is the only command that returns session data, and it blocks until the restore-prompt decision. The renderer *can* re-grant a path that is already in the persisted `recent_files` list (via `grant_recent_path`, used by the in-app Recent Files list and Welcome screen), but it cannot grant an arbitrary path.
+**Session data is redacted from the renderer-facing settings read.** `read_settings` (renderer-callable) returns settings with `last_session` stripped, so a compromised renderer cannot read previous-session file paths or preserved unsaved-buffer content before the user consents. `get_last_session` is the only command that returns session data, and it blocks until the restore-prompt decision (after a normal quit, it returns the files that are opened again). The renderer *can* re-grant a path that is already in the persisted `recent_files` list (via `grant_recent_path`, used by the in-app Recent Files list and Welcome screen), but it cannot grant an arbitrary path.
 
 **Out-of-scope paths (no grant needed):**
 - App config directory (settings, recent files, crash log, and `backups` for copies made by in-place saves) — managed by `read_settings`, `write_settings`, `save_session`, `add_recent_file`, `append_crash_log`. The renderer cannot pass arbitrary paths to these commands.
 - The `--wait` lock files in the system temp dir — created and cleaned up by the backend, never written based on a renderer-supplied path.
 
 **What this protects against:**
-- A renderer compromise cannot read `~/.ssh/`, `~/.aws/credentials`, browser session stores, etc. The reachable set is bounded to: files the user actively opened in this session via a native gesture, files the user chose to restore at launch, files already in the persisted recent-files list (grantable via `grant_recent_path`), and the previously-opened workspace folder (recursively granted at startup). All of these are paths the user opened by a deliberate action in this or a prior session.
+- A renderer compromise cannot read `~/.ssh/`, `~/.aws/credentials`, browser session stores, etc. The reachable set is bounded to: files the user actively opened in this session via a native gesture, files the user chose to restore at launch, up to 100 files that were open at the last normal quit, files already in the persisted recent-files list (grantable via `grant_recent_path`), and the previously-opened workspace folder (recursively granted at startup). All of these are paths the user opened by a deliberate action in this or a prior session.
 - A compromised renderer cannot programmatically open a file dialog with an `invoke` call to a primitive command — those commands don't exist. The narrow `request_menu_action` allowlist (three action strings, no path argument) is the only invokable surface.
 - A compromised renderer cannot grant an *arbitrary* path: `grant_recent_path` only grants paths already present in the persisted `recent_files` list, and `last_session` is redacted from `read_settings` (session data is available only via the consent-gated `get_last_session`).
-- **Accepted convenience (documented trade-off):** the previously-opened folder is recursively re-granted at startup without a fresh user gesture, so the file explorer can restore the last workspace. This widens the post-compromise reachable set to that one folder tree (the folder the user opened in the prior session). Gating it behind a per-launch confirmation is the stricter alternative if this trade-off is unacceptable for a deployment.
+- **Accepted convenience (documented trade-off):** the previously-opened folder is recursively re-granted at startup without a fresh user gesture, so the file explorer can restore the last workspace. This widens the post-compromise reachable set to that one folder tree (the folder the user opened in the prior session). Gating it behind a per-launch confirmation is the stricter alternative if this trade-off is unacceptable for a deployment. The files that were open at the last normal quit are granted again in the same way; turning off **Reopen files from last time** in Settings prevents that.
 
 **What this does NOT protect against:**
-- An attacker who can drive the OS file dialog (e.g. via Accessibility / Apple Events / UI Automation) after triggering `request_menu_action` can still cause the user to grant arbitrary paths. Defense here relies on the user being physically present at the picker. OS-level sandboxing (macOS App Sandbox + PowerBox; Windows AppContainer) is the only kernel-enforced answer and is tracked as a longer-term project.
+- An attacker who can drive the OS file dialog (e.g. via Accessibility / Apple Events / UI Automation) after triggering `request_menu_action` can still cause the user to grant arbitrary paths. Defense here relies on the user being physically present at the picker. OS-level sandboxing (macOS App Sandbox + PowerBox; Windows AppContainer) is the only kernel-enforced answer. The Mac App Store build has it (see below); for the other builds it is tracked as a longer-term project.
 - A persistent supply-chain compromise of a frontend dependency could continually call `request_menu_action` to harass the user with picker dialogs, but cannot bypass the picker itself.
+
+### Mac App Store Build
+
+The build for the Mac App Store runs in the macOS App Sandbox, so macOS itself limits it to its own container and to what the user chose. The file authority model above applies as well. What differs from the other builds:
+
+- **Entitlements** (`src-tauri/entitlements.appstore.plist`): the sandbox, reading and writing files the user chose, bookmarks for them, and outgoing connections. The app makes no connections of its own, but the system's web view doesn't load the window's page without that last one. `files.user-selected.executable` keeps macOS from marking every saved script as a download.
+- **Remembered paths need a bookmark.** After a restart, macOS refuses files the user chose earlier unless the app kept a security-scoped bookmark. The backend (`src-tauri/src/bookmarks.rs`) keeps one for each recent file, each file of the last session and the open folder, in the owner-only file `bookmarks.json` in the app config directory. It makes them only for paths that have a grant, removes them when the path is no longer remembered, and never shows them to the renderer. A bookmark also finds a file that was moved, but such a file gets no grant. For a file that is read-only when its bookmark is made, macOS only allows reading after a restart, so replacing it needs File → Open first.
+- **One file means one name.** The Save panel gives access to the chosen name only, not to a temporary file beside it. A new document is therefore written under its own name at once (never over an existing file) and deleted if the save fails, and an existing one is overwritten in place with a copy of the old content in `backups`. A file that was opened by itself can't be renamed; its folder has to be open.
+- **No update check**, and the Content Security Policy doesn't allow connections to `zitext.com`.
+
+`cargo test --lib -- --ignored in_the_app_sandbox` runs the backend's commands in the real sandbox. It opens no window, but leaves an app container in `~/Library/Containers`.
 
 ### File Size Limits
 

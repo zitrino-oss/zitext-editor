@@ -736,8 +736,7 @@ function App() {
             await invoke('cancel_app_close', { token }).catch(() => { /* request already expired */ });
             return;
         }
-        beginClose();
-        await invoke('confirm_app_close', { token }).catch(() => cancelClose());
+        await invoke('confirm_app_close', { token, ...beginClose() }).catch(() => cancelClose());
     };
     const finishQuitRef = useRef(finishQuit);
     finishQuitRef.current = finishQuit;

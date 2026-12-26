@@ -169,6 +169,47 @@ impl DocumentFolder {
             create_in(&self.handle, &self.path, TEMP_WRITE_PREFIX, 0o666)
         }
     }
+    /// The same where no other file may be made beside the document: in the
+    /// macOS sandbox the user's choice in the Save panel counts for that one
+    /// file. A new document is then written under its own name at once, the
+    /// content for an existing one in the app's folder.
+    #[cfg(unix)]
+    pub(crate) fn create_temp_or_document(&self, replaces: bool) -> io::Result<TempFile> {
+        match self.create_temp(replaces) {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => match replaces {
+                true => self.create_temp_in_app_folder().map_err(|_| error),
+                false => self.create_document(),
+            },
+            result => result,
+        }
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn create_temp_or_document(&self, replaces: bool) -> io::Result<TempFile> {
+        self.create_temp(replaces)
+    }
+
+    /// Creates the document itself, never over an existing file. Unless it is
+    /// published, it is deleted again like any other temporary file.
+    #[cfg(unix)]
+    fn create_document(&self) -> io::Result<TempFile> {
+        let folder = self.handle.try_clone()?;
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        Ok(TempFile {
+            file: open_at(&self.handle, &self.name, flags, 0o666)?,
+            folder,
+            path: self.path.join(&self.name),
+            is_document: true,
+            done: false,
+        })
+    }
+
+    #[cfg(unix)]
+    fn create_temp_in_app_folder(&self) -> io::Result<TempFile> {
+        let copies = self.copies_in_app_folder()?;
+        sweep_stale_temp_files(&copies.path);
+        create_private(&copies.handle, &copies.path, TEMP_WRITE_PREFIX)
+    }
+
     #[cfg(not(unix))]
     pub(crate) fn create_temp(&self, _replaces: bool) -> io::Result<TempFile> {
         let temp = create_private(&self.path, TEMP_WRITE_PREFIX)?;
@@ -194,7 +235,23 @@ impl DocumentFolder {
             // The folder does not allow new files, but the document itself may
             // still be writable (shared folders with per-file permissions).
             (Err(error), Some(original)) if error.kind() == ErrorKind::PermissionDenied => {
-                return self.write_in_place(original, bytes);
+                match self.open_for_overwrite() {
+                    Ok(file) => return self.overwrite(original, file, bytes),
+                    // A read-only file the user agreed to replace. The macOS
+                    // sandbox lets a file from elsewhere take its place.
+                    #[cfg(unix)]
+                    Err(refused) if refused.kind() == ErrorKind::PermissionDenied => self
+                        .create_temp_in_app_folder()
+                        .map_err(|_| not_writable(&refused))?,
+                    Err(error) => return Err(not_writable(&error)),
+                }
+            }
+            #[cfg(unix)]
+            (Err(error), None) if error.kind() == ErrorKind::PermissionDenied => {
+                self.create_document().map_err(|error| match error.kind() {
+                    ErrorKind::AlreadyExists => FILE_CHANGED.to_string(),
+                    _ => format!("Failed to create the file: {error}"),
+                })?
             }
             (Err(error), _) => return Err(format!("Failed to create temporary file: {error}")),
         };
@@ -226,10 +283,14 @@ impl DocumentFolder {
         // Writing took a while. Another program may have saved the document
         // meanwhile, and its version was never compared with anything.
         #[cfg(unix)]
-        if status_at(&self.handle, &self.name).ok().map(|now| now.id)
-            != original.and_then(|original| original.id)
         {
-            return Err(FILE_CHANGED.to_string());
+            let expected = match temp.is_document {
+                true => identity(temp.as_file()),
+                false => original.and_then(|original| original.id),
+            };
+            if status_at(&self.handle, &self.name).ok().map(|now| now.id) != expected {
+                return Err(FILE_CHANGED.to_string());
+            }
         }
         if let Err(error) = self.publish(temp) {
             // The document may be writable where replacing it is not allowed
@@ -240,7 +301,7 @@ impl DocumentFolder {
                 Some(original) if replacing_is_refused(&error) => {
                     self.write_in_place(original, bytes)
                 }
-                _ => Err(format!("Failed to replace destination file: {error}")),
+                _ => Err(cant_replace(&error)),
             };
         }
         self.sync()
@@ -252,12 +313,54 @@ impl DocumentFolder {
     /// Renames the finished file over the document.
     #[cfg(unix)]
     pub(crate) fn publish(&self, mut temp: TempFile) -> io::Result<()> {
-        let from = temp.path.file_name().unwrap_or_default();
-        rename_at(&self.handle, from, &self.handle, &self.name)?;
+        self.put_in_place(&mut temp)
+    }
+    #[cfg(unix)]
+    fn put_in_place(&self, temp: &mut TempFile) -> io::Result<()> {
+        if !temp.is_document {
+            let from = temp.path.file_name().unwrap_or_default();
+            rename_at(&temp.folder, from, &self.handle, &self.name)?;
+        } else if !temp.has_its_name()? {
+            return Err(io::Error::other("another program has replaced it"));
+        }
         // The temporary name is gone, so there is nothing left to clean up.
         temp.done = true;
         Ok(())
     }
+
+    /// The same for a file from `create_temp_or_document`. One that was made
+    /// in the app's folder can be on another volume, or not be allowed to take
+    /// the document's place. Its content then goes over the old one.
+    #[cfg(unix)]
+    pub(crate) fn publish_or_copy(
+        &self,
+        original: Option<&Original>,
+        mut temp: TempFile,
+    ) -> Result<(), String> {
+        let Err(error) = self.put_in_place(&mut temp) else {
+            return Ok(());
+        };
+        match original {
+            Some(original) if temp.path.parent() != Some(&self.path) => {
+                let file = self.open_for_overwrite().map_err(|e| not_writable(&e))?;
+                let mut content = temp.as_file();
+                content
+                    .rewind()
+                    .map_err(|e| format!("Failed to read the finished file: {e}"))?;
+                self.overwrite_using(replace_content, original, file, &mut content)
+            }
+            _ => Err(cant_replace(&error)),
+        }
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn publish_or_copy(
+        &self,
+        _original: Option<&Original>,
+        temp: TempFile,
+    ) -> Result<(), String> {
+        self.publish(temp).map_err(|e| cant_replace(&e))
+    }
+
     #[cfg(not(unix))]
     pub(crate) fn publish(&self, temp: TempFile) -> io::Result<()> {
         // The open handle keeps the folder from being renamed or replaced.
@@ -324,10 +427,10 @@ impl DocumentFolder {
     }
 
     fn overwrite(&self, original: &Original, file: File, bytes: &[u8]) -> Result<(), String> {
-        self.overwrite_using(replace_content, original, file, bytes)
+        self.overwrite_using(replace_content, original, file, &mut &bytes[..])
     }
 
-    /// Writes `bytes` over the whole of `file`. A copy of the old text is on
+    /// Writes `content` over the whole of `file`. A copy of the old text is on
     /// disk before anything is changed. It is removed when the new text is
     /// written or the old text is back, and stays otherwise.
     fn overwrite_using(
@@ -335,7 +438,7 @@ impl DocumentFolder {
         write: impl Fn(&mut File, &mut dyn Read) -> io::Result<()>,
         original: &Original,
         mut file: File,
-        bytes: &[u8],
+        content: &mut dyn Read,
     ) -> Result<(), String> {
         // Another file may have taken the name since the save began.
         if identity(&file) != original.id {
@@ -344,7 +447,7 @@ impl DocumentFolder {
         let copy = self.copy_text_of(&mut file).map_err(|e| {
             format!("Couldn't keep a copy of the file's old text, so nothing was changed: {e}")
         })?;
-        let Err(error) = write(&mut file, &mut &bytes[..]) else {
+        let Err(error) = write(&mut file, content) else {
             // Another program may have put its own file in the document's
             // place while the old text was copied. The new text is then in a
             // file that no longer has the name, so it is not saved.
@@ -541,7 +644,11 @@ fn replacing_is_refused(error: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     matches!(
         error.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+        ErrorKind::PermissionDenied
+            | ErrorKind::ResourceBusy
+            // Content that was prepared in the app's folder, for a document on
+            // another volume.
+            | ErrorKind::CrossesDevices
     ) || cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
@@ -574,6 +681,10 @@ fn same_content(mut one: &File, mut other: &File) -> bool {
             _ => return false,
         }
     }
+}
+
+fn cant_replace(error: &io::Error) -> String {
+    format!("Failed to replace destination file: {error}")
 }
 
 fn not_writable(error: &io::Error) -> String {
@@ -693,6 +804,8 @@ pub(crate) struct TempFile {
     /// the folder is moved meanwhile.
     folder: File,
     path: PathBuf,
+    /// It already has the document's own name (see `create_document`).
+    is_document: bool,
     done: bool,
 }
 #[cfg(not(unix))]
@@ -712,7 +825,16 @@ impl TempFile {
     }
 
     fn remove(&self) -> io::Result<()> {
+        if self.is_document && !self.has_its_name()? {
+            return Ok(());
+        }
         remove_at(&self.folder, self.path.file_name().unwrap_or_default(), 0)
+    }
+
+    /// False when another program has put its own file under this name.
+    fn has_its_name(&self) -> io::Result<bool> {
+        let name = self.path.file_name().unwrap_or_default();
+        Ok(status_at(&self.folder, name)?.id == status_of(&self.file)?.id)
     }
 }
 #[cfg(not(unix))]
@@ -1042,6 +1164,7 @@ fn create_in(folder: &File, path: &Path, prefix: &str, mode: u32) -> io::Result<
         folder: cleanup,
         // From here on TempFile deletes it.
         path: path.keep()?,
+        is_document: false,
         done: false,
     })
 }
@@ -1582,6 +1705,75 @@ mod tests {
         assert_eq!(leftovers(path.parent().unwrap()), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_document_made_without_a_temporary_file_is_kept_only_when_finished() {
+        let (_directory, path) = document(b"old");
+        let folder = DocumentFolder::open(&path, |_| true).unwrap();
+        let taken = folder.create_document().err().unwrap();
+        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        let new = path.with_file_name("new.txt");
+        let folder = DocumentFolder::open(&new, |_| true).unwrap();
+        drop(folder.create_document().unwrap());
+        assert!(!new.exists(), "a save that failed leaves nothing");
+
+        // A file that another program put there meanwhile is not deleted.
+        let unfinished = folder.create_document().unwrap();
+        fs::remove_file(&new).unwrap();
+        fs::write(&new, b"theirs").unwrap();
+        assert!(folder.publish(unfinished).is_err());
+        assert_eq!(fs::read(&new).unwrap(), b"theirs");
+
+        fs::remove_file(&new).unwrap();
+        let mut finished = folder.create_document().unwrap();
+        finished.write_all(b"text").unwrap();
+        folder.publish(finished).unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"text");
+    }
+
+    /// Runs the calling test again in a process that may write nowhere but at
+    /// `writable`, like a store build after the Save panel.
+    #[cfg(target_os = "macos")]
+    fn run_confined(test: &str, writable: &[&Path]) {
+        let mut rules = String::from("(version 1)(allow default)(deny file-write*)");
+        for path in writable {
+            rules.push_str(&format!("(allow file-write* (literal {path:?}))"));
+        }
+        let run = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &rules])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("save::tests::{test}")])
+            .env(CONFINED, writable[0])
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+    }
+    #[cfg(target_os = "macos")]
+    const CONFINED: &str = "ZITEXT_TEST_CONFINED_TO";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_document_is_saved_where_nothing_else_may_be_made() {
+        const NAME: &str = "a_new_document_is_saved_where_nothing_else_may_be_made";
+        if let Some(path) = std::env::var_os(CONFINED).map(PathBuf::from) {
+            let beside = path.with_file_name("beside.txt");
+            assert!(fs::write(&beside, b"text").is_err(), "not confined");
+            assert!(save(&beside, b"text").is_err());
+            save(&path, b"first").unwrap();
+            return;
+        }
+        let (_directory, path) = document(b"old");
+        let new = path.with_file_name("new \"file\".txt");
+        run_confined(NAME, &[&new]);
+        assert_eq!(fs::read(&new).unwrap(), b"first");
+        let folder = fs::read_dir(path.parent().unwrap()).unwrap();
+        assert_eq!(folder.count(), 2, "only the old and the new document");
+    }
+
     #[test]
     fn overwriting_in_place_shortens_the_file() {
         let (_directory, path) = document(b"old and longer");
@@ -1913,7 +2105,7 @@ mod tests {
             replace_content(file, content)
         };
         folder
-            .overwrite_using(check, &original, file, b"new")
+            .overwrite_using(check, &original, file, &mut &b"new"[..])
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(all_copies(&path), Vec::<PathBuf>::new());
@@ -1924,7 +2116,7 @@ mod tests {
         let (_directory, path) = document(b"old text");
         let (folder, original, file) = opened(&path);
         let error = folder
-            .overwrite_using(failing(1), &original, file, b"new")
+            .overwrite_using(failing(1), &original, file, &mut &b"new"[..])
             .unwrap_err();
         assert!(error.starts_with("Failed to write the file:"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), b"old text");
@@ -1939,7 +2131,7 @@ mod tests {
         for path in [&other, &path] {
             let (folder, original, file) = opened(path);
             let error = folder
-                .overwrite_using(failing(2), &original, file, b"new")
+                .overwrite_using(failing(2), &original, file, &mut &b"new"[..])
                 .unwrap_err();
             let named = |copy: &PathBuf| error.contains(&*copy.to_string_lossy());
             assert!(all_copies(path).iter().any(named), "{error}");
@@ -2052,7 +2244,7 @@ mod tests {
             replace_content(file, content)
         };
         let error = folder
-            .overwrite_using(swap, &original, file, b"new")
+            .overwrite_using(swap, &original, file, &mut &b"new"[..])
             .unwrap_err();
         assert_eq!(error, FILE_CHANGED);
         assert_eq!(fs::read(&path).unwrap(), b"their version");
@@ -2067,7 +2259,7 @@ mod tests {
             Err(ErrorKind::PermissionDenied.into())
         };
         let error = folder
-            .overwrite_using(refuse, &original, file, b"new")
+            .overwrite_using(refuse, &original, file, &mut &b"new"[..])
             .unwrap_err();
         assert!(!error.contains("copy"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), b"old text");
@@ -2076,7 +2268,11 @@ mod tests {
 
     #[test]
     fn only_a_refusal_to_replace_leads_to_writing_in_place() {
-        for kind in [ErrorKind::PermissionDenied, ErrorKind::ResourceBusy] {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::ResourceBusy,
+            ErrorKind::CrossesDevices,
+        ] {
             assert!(replacing_is_refused(&kind.into()), "{kind:?}");
         }
         // The document is whole; writing over it on such a disk could end that.

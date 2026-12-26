@@ -5552,6 +5552,8 @@ dependencies = [
  "encoding_rs",
  "gtk",
  "libc",
+ "objc2",
+ "objc2-foundation",
  "rand",
  "regex",
  "rfd",

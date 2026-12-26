@@ -8,7 +8,7 @@ import { useTabManager } from './useTabManager';
 import { useFileManager } from './useFileManager';
 import { useSettingsManager } from './useSettingsManager';
 import { useSplitViewManager } from './useSplitViewManager';
-import { saveSession, getLastSession, rebuildNativeMenu } from '../utils/fileOperations';
+import { saveSession, getLastSession } from '../utils/fileOperations';
 import { openListenersReady } from '../utils/openRequests';
 import { fileWatcher } from '../utils/fileWatcher';
 import { detectLanguageFromContent } from '../utils/contentLanguageDetection';
@@ -16,6 +16,7 @@ import { AUTO_LANGUAGE_DETECTION_THRESHOLD } from '../constants';
 import { endTimer } from '../utils/perfMetrics';
 import { disposeModelForTab } from '../utils/editorModels';
 import { recoveryBaseline } from '../utils/recoveryBaseline';
+import { buildSessionAtQuit } from '../utils/sessionSnapshot';
 
 const SESSION_SAVE_INTERVAL_MS = 30_000; // periodic snapshot every 30 seconds
 // After an edit, snapshot once typing pauses (or at least every 10 s while it
@@ -23,6 +24,9 @@ const SESSION_SAVE_INTERVAL_MS = 30_000; // periodic snapshot every 30 seconds
 // then loses a couple of seconds of edits instead of up to 30.
 const CHANGE_SNAPSHOT_DELAY_MS = 2_000;
 const CHANGE_SNAPSHOT_MAX_WAIT_MS = 10_000;
+// The window appears once the files of the last quit are open. After this long,
+// the ones that are left are given up on.
+const REOPEN_LIMIT_MS = 15_000;
 
 // Content detection runs when this much text arrives at once (a paste), or
 // when the document grows past one of these sizes while typing.
@@ -49,8 +53,13 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
     const initializationStarted = useRef(false);
     // Crash snapshots start only once startup (including session restore)
     // has finished; an earlier snapshot would replace the stored session with
-    // a partial set of tabs.
+    // a partial set of tabs. The same goes for a late "Restore".
     const initializedRef = useRef(false);
+    /** The files of a normal quit, while startup opens them again. */
+    const reopeningRef = useRef<SessionFile[] | null>(null);
+    /** Tabs opened from outside the app (launch files, Finder, a second launch)
+     *  during startup. The last one is what the user wants to see. */
+    const requestedTabsRef = useRef<string[]>([]);
     const lateRestoreUnlistenRef = useRef<UnlistenFn | null>(null);
     const restoreLateSessionRef = useRef<() => Promise<void>>(async () => {});
     const initializeEditorRef = useRef<() => Promise<void>>(async () => {});
@@ -87,6 +96,7 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
     const findTabIdByPath = tabManager.findTabIdByPath;
     const openRequestedFile = useCallback(async (path: string, skipMenuRebuild = false): Promise<string | null> => {
         const tabId = await openFile(path, 1, 1, 0, 0, skipMenuRebuild);
+        if (tabId && !initializedRef.current) requestedTabsRef.current.push(tabId);
         if (!tabId && !findTabIdByPath(path)) {
             void invoke('signal_tab_closed', { path }).catch(() => { /* bookkeeping only */ });
         }
@@ -101,6 +111,7 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
             .catch(error => console.error('Editor initialization failed:', error))
             .finally(() => {
                 initializedRef.current = true;
+                reopeningRef.current = null;
                 setIsInitializing(false);
                 endTimer('app-startup');
             });
@@ -115,26 +126,32 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
     const restoreDiskEntries = async (entries: SessionFile[], pathToTabId: Map<string, string>) => {
         const BATCH_SIZE = 5;
         const recovered: string[] = [];
+        const missing: string[] = [];
+        const deadline = Date.now() + REOPEN_LIMIT_MS;
+        const open = async (file: SessionFile): Promise<string | null> => {
+            if (file.closed && (file.unavailable || Date.now() > deadline)) return null;
+            return fileManager.openFile(
+                file.path,
+                file.cursor_line,
+                file.cursor_column,
+                file.scroll_top || 0,
+                file.scroll_left || 0,
+                true,
+                // Unsaved edits of a file that can't be reopened become a
+                // Recovered tab below, with its own notice.
+                file.closed ? 'reopening'
+                    : file.is_dirty === true && file.content !== undefined ? 'failures' : 'no',
+            );
+        };
         for (let i = 0; i < entries.length; i += BATCH_SIZE) {
             const batch = entries.slice(i, i + BATCH_SIZE);
-            const results = await Promise.allSettled(
-                batch.map(file => fileManager.openFile(
-                    file.path,
-                    file.cursor_line,
-                    file.cursor_column,
-                    file.scroll_top || 0,
-                    file.scroll_left || 0,
-                    true,
-                    // Unsaved edits of a file that can't be reopened become a
-                    // Recovered tab below, with its own notice.
-                    file.is_dirty === true && file.content !== undefined,
-                ))
-            );
+            const results = await Promise.allSettled(batch.map(open));
             results.forEach((result, idx) => {
                 const file = batch[idx];
                 const tabId = result.status === 'fulfilled' ? result.value : null;
                 if (tabId) {
                     pathToTabId.set(file.path, tabId);
+                    if (file.is_pinned) tabManager.updateTab(tabId, { isPinned: true });
                     // Re-apply unsaved edits captured in a crash snapshot
                     // on top of the freshly-opened (on-disk) content.
                     if (file.is_dirty && file.content !== undefined) {
@@ -155,8 +172,9 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                     }
                     return;
                 }
+                const name = file.path.split(/[/\\]/).pop() || file.path;
+                if (file.closed) missing.push(name);
                 if (file.is_dirty && file.content !== undefined) {
-                    const name = file.path.split(/[/\\]/).pop() || file.path;
                     const recoveredId = tabManager.createNewTab();
                     tabManager.updateTab(recoveredId, {
                         title: `Recovered - ${name}`,
@@ -177,6 +195,14 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                 `(${recovered.join(', ')}). They are open as "Recovered" tabs; use Save As to keep them.`,
             );
         }
+        if (missing.length > 0) {
+            const names = missing.slice(0, 3).map(name => `"${name}"`).join(', ');
+            const more = missing.length > 3 ? ` and ${missing.length - 3} more` : '';
+            errorService.showWarning(
+                `${missing.length} file(s) from last time could not be opened (${names}${more}). ` +
+                'They may have been moved or deleted, or are too large now.',
+            );
+        }
     };
 
     // Late "Restore": fetch the now-released file entries and open the ones
@@ -186,8 +212,15 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
         const openPaths = new Set(tabManager.tabs.map(t => t.path).filter(Boolean));
         const pending = session.filter(f => !f.is_untitled && !openPaths.has(f.path));
         if (pending.length === 0) return;
-        await restoreDiskEntries(pending, new Map());
-        await rebuildNativeMenu();
+        // The stored session is the only copy of the unsaved text until all of
+        // it is in its tab: no snapshot may replace it, and a quit keeps it.
+        initializedRef.current = false;
+        try {
+            await restoreDiskEntries(pending, new Map());
+        } finally {
+            initializedRef.current = true;
+        }
+        await fileManager.rebuildMenuOnce();
     };
 
     useEffect(() => () => {
@@ -233,6 +266,7 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
         // next snapshot overwrite unsaved crash-recovery content. The launched
         // files are opened afterwards and become the active tab.
         const session = await getLastSession();
+        if (session.some(file => file.closed)) reopeningRef.current = session;
 
         if (session.length > 0 || startupFiles.length > 0) {
             // Maps path → returned tab ID so we can activate the right tab afterwards
@@ -261,6 +295,9 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                 }
 
                 await restoreDiskEntries(session.filter(f => !f.is_untitled), pathToTabId);
+                // Several files are read at once, so their tabs were added in
+                // the order the reads finished.
+                tabManager.orderTabs(session.flatMap(f => pathToTabId.get(f.path) ?? []));
             }
 
             // Priority 2: Open startup files, one at a time so their tabs come
@@ -275,26 +312,23 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
                 }
             }
 
-            // Rebuild menu once after all files are loaded
-            await rebuildNativeMenu();
-
             // Activate the desired tab directly using the tab ID we already know —
             // no timing-dependent ref/useEffect needed.
-            let desiredTabId: string | null = null;
-            if (startupFiles.length > 0) {
-                const lastPath = startupFiles[startupFiles.length - 1];
-                desiredTabId = pathToTabId.get(lastPath) ?? null;
-            } else {
+            const requested = requestedTabsRef.current;
+            let desiredTabId: string | null = requested[requested.length - 1] ?? null;
+            if (!desiredTabId) {
                 // The previously-active tab is marked in the session itself
                 // (active_tab_path is no longer exposed via read_settings).
+                // If that tab didn't come back, the last one is shown.
                 const activeFile = session.find(f => f.is_active);
-                if (activeFile) desiredTabId = pathToTabId.get(activeFile.path) ?? null;
+                const opened = session.flatMap(f => pathToTabId.get(f.path) ?? []);
+                desiredTabId = (activeFile && pathToTabId.get(activeFile.path)) ?? opened[opened.length - 1] ?? null;
             }
-            // A file opened while startup was running (Finder, a second launch,
-            // during the restore prompt) is what the user asked for last:
-            // leave it active instead of switching to a restored tab.
-            const restoredIds = new Set(pathToTabId.values());
-            const openedDuringStartup = tabManager.getTabIds().some(id => !restoredIds.has(id));
+            // Any other tab opened while startup was running is what the user
+            // asked for last: leave it active instead of switching to a
+            // restored tab.
+            const known = new Set([...pathToTabId.values(), ...requested]);
+            const openedDuringStartup = tabManager.getTabIds().some(id => !known.has(id));
             if (desiredTabId && !openedDuringStartup) {
                 tabManager.setActiveTabId(desiredTabId);
             }
@@ -305,6 +339,9 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
         if (tabManager.getTabIds().length === 0) {
             tabManager.createNewTab();
         }
+        // The macOS menu starts without the recent files and the user's own
+        // shortcuts. Not waited for: looking the files up can take a moment.
+        void fileManager.rebuildMenuOnce();
     };
     initializeEditorRef.current = initializeEditor;
 
@@ -372,11 +409,28 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
     // repopulate the session the backend just cleared (between the clear and the
     // webview finishing teardown).
     const closingRef = useRef(false);
-    const beginClose = useCallback(() => { closingRef.current = true; }, []);
+    const { getTabSaveSnapshot } = tabManager;
+    /** Returns what the backend is told about the open files, for the next launch. */
+    const beginClose = useCallback((): { session: SessionFile[] } | { keepSession: true } => {
+        closingRef.current = true;
+        // The files of the last session are still being opened: the stored
+        // session has all of them, the tabs don't yet.
+        if (!initializedRef.current) {
+            return reopeningRef.current ? { session: reopeningRef.current } : { keepSession: true };
+        }
+        const { tabs, activeTabId } = sessionStateRef.current;
+        // A document that "Save All & Quit" has just given a file is not
+        // rendered with its path yet, so the path is read synchronously.
+        const open = tabs.flatMap(tab => {
+            const saved = getTabSaveSnapshot(tab.id);
+            return saved ? [{ ...tab, path: saved.path }] : [];
+        });
+        return { session: buildSessionAtQuit(open, activeTabId) };
+    }, [getTabSaveSnapshot]);
     /** The quit didn't happen after all: snapshots resume. */
     const cancelClose = useCallback(() => { closingRef.current = false; }, []);
 
-    // Periodic crash-recovery snapshot. Clearing the session on a clean quit is
+    // Periodic crash-recovery snapshot. Replacing it on a clean quit is
     // handled synchronously in the backend `confirm_app_close` (so it can't race
     // teardown); a crash/kill skips that and restores from the last snapshot.
     useEffect(() => {
