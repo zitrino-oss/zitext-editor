@@ -1669,10 +1669,11 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     // Written beside the destination and renamed over it, so a failed export
     // never leaves a half-written file under the chosen name. The rename
     // replaces the directory entry itself and never follows a link there.
+    // Where nothing may be made beside it, see `create_temp_or_document`.
     let folder = DocumentFolder::open(&destination, grant_covers)?;
     let original = folder.original()?;
     let temp = folder
-        .create_temp(original.is_some())
+        .create_temp_or_document(original.is_some())
         .map_err(|e| format!("Couldn't create the exported file: {e}"))?;
     if let Some(original) = &original {
         if !original.copy_access_to(&temp) {
@@ -1690,9 +1691,7 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     let _write_guard = FILE_WRITE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .blocking_lock();
-    folder
-        .publish(temp)
-        .map_err(|e| format!("Couldn't replace the destination file: {e}"))?;
+    folder.publish_or_copy(original.as_ref(), temp)?;
     let _ = folder.sync();
     folder.sweep();
     Ok(written)
@@ -3171,6 +3170,38 @@ mod tests {
             Ok(1)
         );
         assert_eq!(fs::read(&out).unwrap(), &content[..3 * DISPLAY_KEEP + 2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_replaces_a_file_where_nothing_may_be_made_beside_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let _serial = serial();
+        let directory = granted_dir();
+        let own = directory.path().join("own");
+        crate::save::keep_copies_in(own.clone());
+        let log = directory.path().join("app.log");
+        fs::write(&log, "one\ntwo\n").unwrap();
+        let folder = directory.path().join("shared");
+        fs::create_dir(&folder).unwrap();
+        let out = folder.join("out.txt");
+        fs::write(&out, "an older and longer export\n").unwrap();
+        let before = fs::metadata(&out).unwrap().ino();
+        let (opened, _) = open_indexed(&log);
+
+        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o500);
+        let refused = fs::write(folder.join("beside"), "").is_err();
+        let exported = export(opened.0, &out, ExportSelection::All);
+        allow(0o700);
+
+        assert_eq!(exported, Ok(2));
+        assert_eq!(fs::read(&out).unwrap(), b"one\ntwo\n");
+        // Root may write anywhere, so it takes the usual way.
+        if refused {
+            assert_eq!(fs::metadata(&out).unwrap().ino(), before);
+            assert_eq!(fs::read_dir(&own).unwrap().count(), 0, "nothing is left");
+        }
     }
 
     #[test]
