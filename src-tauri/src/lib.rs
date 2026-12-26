@@ -25,6 +25,7 @@ mod macos_single_instance;
 // The large file and log viewer: indexes, reads, filters and exports files
 // too big for the editor, without loading them whole.
 mod large_file;
+mod save;
 
 // Lazy static for dialog state management
 use std::sync::OnceLock;
@@ -416,11 +417,51 @@ fn grant_folder(path: &std::path::Path) {
     }
 }
 
-/// Returns true if any active grant covers this path.
-fn is_authorized(path: &std::path::Path) -> bool {
-    let Some(canonical) = canonical_form(path) else {
+/// True when a path stored in an earlier session still leads where it led
+/// then. Stored paths are canonical, so one that now resolves to another
+/// place was replaced by a link (or passes through one). The user never chose
+/// that place, and it must not become accessible on the strength of the old
+/// choice.
+fn is_unmoved(stored: &std::path::Path) -> bool {
+    let Some(canonical) = canonical_form(stored) else {
         return false;
     };
+    // A rename that only changes letter case is still the same place where
+    // names are case-insensitive.
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || (cfg!(any(windows, target_os = "macos"))
+                && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+    };
+    same(&canonical, stored)
+}
+
+/// Grants a file remembered from an earlier session. False when the path
+/// leads somewhere else now; the user can still open it with File → Open.
+fn grant_stored_file(path: &std::path::Path) -> bool {
+    let unmoved = is_unmoved(path);
+    if unmoved {
+        grant_file(path);
+    }
+    unmoved
+}
+
+/// The same for the project folder that was open.
+fn grant_stored_folder(path: &std::path::Path) -> bool {
+    let unmoved = is_unmoved(path);
+    if unmoved {
+        grant_folder(path);
+    }
+    unmoved
+}
+
+/// Returns true if any active grant covers this path.
+fn is_authorized(path: &std::path::Path) -> bool {
+    canonical_form(path).is_some_and(|canonical| grant_covers(&canonical))
+}
+
+/// The same for a path that is known to be canonical.
+fn grant_covers(canonical: &std::path::Path) -> bool {
     let Ok(g) = grants().lock() else {
         return false;
     };
@@ -435,8 +476,18 @@ fn is_authorized(path: &std::path::Path) -> bool {
 
 /// Validates the path AND verifies a grant covers it.
 /// This is the standard guard for fs commands that take a user-supplied path.
+///
+/// Every path without a grant gets the same answer, so asking about one does
+/// not tell whether it exists or what is there.
 fn authorize_path(path: &str) -> Result<PathBuf, String> {
-    let validated = validate_path(path)?;
+    let validated = validate_path(path).map_err(|reason| {
+        let path = std::path::Path::new(path);
+        if may_touch(path) && is_authorized(path) {
+            reason
+        } else {
+            ACCESS_DENIED.to_string()
+        }
+    })?;
     if !is_authorized(&validated) {
         if granted_but_folder_missing(&validated) {
             return Err(format!(
@@ -816,12 +867,9 @@ fn get_config_path(app: tauri::AppHandle) -> Result<PathBuf, String> {
         })
 }
 
-/// Writes a user document through a same-directory temporary file and then
-/// atomically replaces the destination. The temporary file is create-new,
-/// inherits the destination's permissions when one exists, and is flushed
-/// before publication.
+/// Writes a user document (see `save`), in the folder the grant is for.
 fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    atomic_write(path, bytes, false)
+    save::save_document(path, bytes, grant_covers)
 }
 
 /// Writes one of the app's own state files (settings and crash-recovery
@@ -829,10 +877,30 @@ fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String>
 /// (0600) in an owner-only directory (0700) on Unix, whatever the umask or the
 /// previous file's permissions were.
 fn atomic_write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Destination has no parent directory".to_string())?;
+    ensure_private_dir(parent)?;
+    // tempfile creates files owner-only (0600).
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_WRITE_PREFIX)
+        .tempfile_in(parent)
+        .map_err(|e| format!("Failed to create temporary file: {e}"))?;
+    temp.write_all(bytes)
+        .map_err(|e| format!("Failed to write temporary file: {e}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
+    persist_with_retry(temp, path)
+        .map_err(|e| format!("Failed to replace destination file: {e}"))?;
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("Failed to flush destination directory: {e}"))?;
     }
-    atomic_write(path, bytes, true)
+    sweep_stale_temp_files(parent);
+    Ok(())
 }
 
 /// Creates the app's config directory if needed and makes it owner-only.
@@ -906,71 +974,6 @@ fn sweep_stale_temp_files(dir: &std::path::Path) {
     }
 }
 
-/// Overwrites a file in place, keeping its inode and therefore its hard
-/// links, ownership, ACLs and extended attributes. Not crash-atomic, so it is
-/// used only where the atomic replace cannot work or would break the file:
-/// if the write fails, the original content is put back.
-fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::{Seek, SeekFrom};
-    let original =
-        fs::read(path).map_err(|e| format!("Failed to read the file before saving: {e}"))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("Failed to open the file for writing: {e}"))?;
-    let written = file
-        .set_len(0)
-        .and_then(|_| file.write_all(bytes))
-        .and_then(|_| file.sync_all());
-    if let Err(error) = written {
-        let _ = file
-            .set_len(0)
-            .and_then(|_| file.seek(SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(&original))
-            .and_then(|_| file.sync_all());
-        return Err(format!("Failed to write the file: {error}"));
-    }
-    Ok(())
-}
-
-/// A file with several hard links must be written in place: replacing it
-/// would detach this name from the others, which would keep the old text.
-#[cfg(unix)]
-fn has_other_hard_links(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    metadata.nlink() > 1
-}
-#[cfg(not(unix))]
-fn has_other_hard_links(_metadata: &fs::Metadata) -> bool {
-    false
-}
-
-/// macOS: carry the original's ACL and extended attributes (Finder tags,
-/// quarantine, custom metadata) over to the replacement. Best effort: the
-/// save itself must not fail because metadata could not be copied.
-#[cfg(target_os = "macos")]
-fn copy_file_metadata(from: &std::path::Path, to: &std::path::Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(from), Ok(to)) = (
-        std::ffi::CString::new(from.as_os_str().as_bytes()),
-        std::ffi::CString::new(to.as_os_str().as_bytes()),
-    ) else {
-        return;
-    };
-    // SAFETY: both arguments are valid NUL-terminated paths; a null state is
-    // allowed by copyfile(3).
-    unsafe {
-        libc::copyfile(
-            from.as_ptr(),
-            to.as_ptr(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-        );
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn copy_file_metadata(_from: &std::path::Path, _to: &std::path::Path) {}
-
 /// Replaces `path` with the temporary file. On Windows a reader that holds the
 /// file without delete sharing (log tailers, antivirus) makes the replace fail
 /// for a moment, so access-denied and sharing violations are retried briefly.
@@ -993,73 +996,6 @@ fn persist_with_retry(
             }
         }
     }
-}
-
-fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Destination has no parent directory".to_string())?;
-
-    // Private files always keep tempfile's owner-only default (0600).
-    let destination_metadata = if private {
-        None
-    } else {
-        fs::metadata(path).ok()
-    };
-    if destination_metadata
-        .as_ref()
-        .is_some_and(has_other_hard_links)
-    {
-        return write_in_place(path, bytes);
-    }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMP_WRITE_PREFIX);
-    #[cfg(unix)]
-    if !private && destination_metadata.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        // Match normal file creation semantics (0666 & !umask), rather than
-        // tempfile's owner-only default, for a newly-created user document.
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let mut temp = match builder.tempfile_in(parent) {
-        Ok(temp) => temp,
-        // The folder does not allow new files, but the document itself may
-        // still be writable (shared folders with per-file permissions).
-        Err(error)
-            if error.kind() == std::io::ErrorKind::PermissionDenied
-                && destination_metadata.is_some() =>
-        {
-            return write_in_place(path, bytes);
-        }
-        Err(error) => return Err(format!("Failed to create temporary file: {error}")),
-    };
-
-    if let Some(metadata) = &destination_metadata {
-        temp.as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|e| format!("Failed to preserve file permissions: {e}"))?;
-    }
-
-    temp.write_all(bytes)
-        .map_err(|e| format!("Failed to write temporary file: {e}"))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
-    if destination_metadata.is_some() {
-        copy_file_metadata(path, temp.path());
-    }
-    persist_with_retry(temp, path)
-        .map_err(|e| format!("Failed to replace destination file: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| format!("Failed to flush destination directory: {e}"))?;
-    }
-
-    sweep_stale_temp_files(parent);
-    Ok(())
 }
 
 /// Shows the native Open File dialog, grants the chosen path, and returns it.
@@ -2175,7 +2111,15 @@ fn validate_session_entries(
             // The file's folder was deleted or renamed: keep the entry (and
             // its unsaved text) so the next launch can offer it as a
             // Recovered tab instead of losing it.
-            Err(e) if e.starts_with(PARENT_MISSING) => true,
+            // It is kept in the form that was checked: spelled any other way
+            // it could lead somewhere else by then.
+            Err(e) if e.starts_with(PARENT_MISSING) => match validate_path(&entry.path) {
+                Ok(checked) => {
+                    entry.path = clean_path(checked);
+                    true
+                }
+                Err(_) => false,
+            },
             Err(e) => {
                 dlog!("Dropping session entry that is no longer authorized: {}", e);
                 false
@@ -2251,6 +2195,42 @@ async fn get_last_session(app: tauri::AppHandle) -> Result<Vec<SessionFile>, Str
     }
 
     Ok(filter_session_for_restore(settings.last_session, restore))
+}
+
+/// The question asked before a previous session is restored. It names the
+/// files, because agreeing gives access to them.
+fn restore_prompt(paths: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let mut message = format!(
+        "ZITEXT found a previous editing session with {} file(s). \
+         Restore those files and any recovered unsaved edits?\n",
+        paths.len()
+    );
+    for path in paths.iter().take(SHOWN) {
+        message.push('\n');
+        message.push_str(&path_for_prompt(path));
+    }
+    if paths.len() > SHOWN {
+        message.push_str(&format!("\n… and {} more", paths.len() - SHOWN));
+    }
+    message
+}
+
+/// A path as shown in a native prompt: the end of a long one, on one line,
+/// without characters that could make it read as something else.
+fn path_for_prompt(path: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    let shown: Vec<char> = path
+        .chars()
+        .map(|c| if hidden(c) { '\u{FFFD}' } else { c })
+        .collect();
+    let skipped = shown.len().saturating_sub(MAX_CHARS);
+    let start = if skipped > 0 { "…" } else { "" };
+    format!("{start}{}", shown[skipped..].iter().collect::<String>())
 }
 
 fn filter_session_for_restore(session: Vec<SessionFile>, restore: bool) -> Vec<SessionFile> {
@@ -3996,27 +3976,32 @@ fn search_file(
 
         // Case-insensitive search runs on a lower-cased copy. Lower-casing can
         // change a character's length ("İ" becomes two characters), so keep,
-        // for every byte of the copy, the index of the original character it
-        // came from; match positions are mapped back through it.
-        let (haystack, origin_char): (std::borrow::Cow<'_, str>, Option<Vec<usize>>) =
+        // for every byte of the copy, where the original character it came
+        // from starts; match positions are mapped back through it.
+        let (haystack, origin): (std::borrow::Cow<'_, str>, Option<Vec<usize>>) =
             if options.case_sensitive {
                 (std::borrow::Cow::Borrowed(line), None)
             } else {
                 let mut lowered = String::with_capacity(line.len());
                 let mut origin = Vec::with_capacity(line.len());
-                for (index, character) in line.chars().enumerate() {
+                for (index, character) in line.char_indices() {
                     let before = lowered.len();
                     lowered.extend(character.to_lowercase());
                     origin.extend(std::iter::repeat_n(index, lowered.len() - before));
                 }
                 (std::borrow::Cow::Owned(lowered), Some(origin))
             };
-        let original_chars = || line.chars();
 
         let mut search_start = 0;
+        let mut attempts = 0u32;
         while search_start < haystack.len() {
             if results.len() >= options.max_results {
                 break;
+            }
+            // One line can hold millions of matches that are not whole words.
+            attempts = attempts.wrapping_add(1);
+            if attempts.is_multiple_of(4096) && !budget.check() {
+                return;
             }
 
             match haystack[search_start..].find(needle.as_str()) {
@@ -4025,50 +4010,45 @@ fn search_file(
                     let abs_start = search_start + rel;
                     let abs_end = abs_start + needle.len();
 
-                    // Positions of the match in the original line, in characters.
-                    let (char_start, char_end) = match &origin_char {
-                        None => (
-                            haystack[..abs_start].chars().count(),
-                            haystack[..abs_end].chars().count(),
-                        ),
-                        Some(origin) => (
-                            origin[abs_start],
-                            origin[abs_end.saturating_sub(1).max(abs_start)] + 1,
-                        ),
+                    // Where the match starts and ends in the original line.
+                    let (line_start, line_end) = match &origin {
+                        None => (abs_start, abs_end),
+                        Some(origin) => {
+                            let last = origin[abs_end.saturating_sub(1).max(abs_start)];
+                            let length = line[last..].chars().next().map_or(0, char::len_utf8);
+                            (origin[abs_start], last + length)
+                        }
                     };
+                    let (before, after) = (&line[..line_start], &line[line_end..]);
                     let is_word = |c: char| c.is_alphanumeric() || c == '_';
                     let ok = !options.whole_word
-                        || ((char_start == 0
-                            || !original_chars().nth(char_start - 1).is_some_and(is_word))
-                            && !original_chars().nth(char_end).is_some_and(is_word));
+                        || (!before.chars().next_back().is_some_and(is_word)
+                            && !after.chars().next().is_some_and(is_word));
 
                     if ok {
-                        // Convert character offsets in the original `line` to
-                        // UTF-16 code units: JavaScript strings are UTF-16, so
-                        // `.slice(start, end)` needs UTF-16 indices.
-                        // 2. Walk the original line to the same char positions and
-                        //    accumulate UTF-16 code units (BMP chars = 1, others = 2).
                         // Bound the preview returned over IPC while retaining
                         // the match and useful context on very long lines.
-                        let preview_start_char = char_start.saturating_sub(512);
+                        let preview_start = before
+                            .char_indices()
+                            .rev()
+                            .nth(511)
+                            .map_or(0, |(index, _)| index);
                         let mut preview = String::new();
-                        for character in line.chars().skip(preview_start_char) {
+                        for character in line[preview_start..].chars() {
                             if preview.len() + character.len_utf8() > MAX_SEARCH_PREVIEW_BYTES {
                                 break;
                             }
                             preview.push(character);
                         }
 
-                        let local_char_start = char_start.saturating_sub(preview_start_char);
-                        let local_char_end = char_end.saturating_sub(preview_start_char);
-                        let utf16_start = preview
-                            .chars()
-                            .take(local_char_start)
-                            .fold(0u32, |n, c| n + c.len_utf16() as u32);
-                        let utf16_end = preview
-                            .chars()
-                            .take(local_char_end)
-                            .fold(0u32, |n, c| n + c.len_utf16() as u32);
+                        // JavaScript strings are UTF-16, so `.slice(start,
+                        // end)` needs positions in UTF-16 code units.
+                        let utf16_position = |line_position: usize| {
+                            let end = (line_position - preview_start).min(preview.len());
+                            preview[..end].encode_utf16().count() as u32
+                        };
+                        let utf16_start = utf16_position(line_start);
+                        let utf16_end = utf16_position(line_end);
 
                         let result_bytes = path.as_os_str().len() + preview.len();
                         if budget.response_bytes.saturating_add(result_bytes)
@@ -4441,6 +4421,10 @@ async fn open_url_in_browser(app: tauri::AppHandle, url: String) -> Result<(), S
         .map_err(|e| format!("Failed to open URL: {e}"))
 }
 
+const MAX_EMAIL_LINK_BYTES: usize = 1000;
+/// How much of a web link the confirmation shows, after the site's name.
+const MAX_SHOWN_LINK_CHARS: usize = 300;
+
 /// Validates a link from the Markdown preview before it may be opened: only
 /// web and email links, never local files or app-internal schemes.
 fn validate_external_link(url: &str) -> Result<url::Url, String> {
@@ -4460,6 +4444,17 @@ fn validate_external_link(url: &str) -> Result<url::Url, String> {
             Ok(parsed)
         }
         "mailto" => {
+            // Mail programs read these differently: some take what follows a
+            // "#" as more fields, and a quote or space can end the link early
+            // where it is passed on as a command line.
+            let ambiguous = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '`');
+            if parsed.fragment().is_some() || parsed.as_str().contains(ambiguous) {
+                return Err("This email link contains characters ZITEXT doesn't open".to_string());
+            }
+            // The confirmation shows an email link in full.
+            if parsed.as_str().len() > MAX_EMAIL_LINK_BYTES {
+                return Err("This email link is too long to open".to_string());
+            }
             // Only the ordinary message fields: some mail clients honour
             // extras such as attach=, which a document could hide in a long link.
             let allowed = ["to", "cc", "bcc", "subject", "body"];
@@ -4487,43 +4482,145 @@ fn link_destination(parsed: &url::Url) -> String {
     }
 }
 
+/// The text of the confirmation for a link.
+fn external_link_prompt(parsed: &url::Url) -> String {
+    let limit = match parsed.scheme() {
+        "mailto" => MAX_EMAIL_LINK_BYTES,
+        _ => MAX_SHOWN_LINK_CHARS,
+    };
+    let mut shown: String = parsed.as_str().chars().take(limit).collect();
+    if parsed.as_str().chars().count() > limit {
+        shown.push('…');
+    }
+    format!(
+        "Open this link outside ZITEXT?\n\n{}\n\n{shown}",
+        link_destination(parsed)
+    )
+}
+
 /// Opens a link clicked in the Markdown preview in the user's browser or mail
 /// client, after a native confirmation that shows the full destination. The
 /// confirmation is native (not renderer UI) so document content cannot fake
-/// or skip it. Returns false when the user cancels.
+/// or skip it. Returns false when the user cancels, or while the confirmation
+/// for another link is open.
 #[tauri::command]
-async fn open_external_link(app: tauri::AppHandle, url: String) -> Result<bool, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+async fn open_external_link(window: tauri::WebviewWindow, url: String) -> Result<bool, String> {
     use tauri_plugin_opener::OpenerExt;
 
     let parsed = validate_external_link(&url)?;
-    let mut shown: String = parsed.as_str().chars().take(300).collect();
-    if parsed.as_str().chars().count() > 300 {
-        shown.push('…');
-    }
-
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .message(format!(
-            "Open this link outside ZITEXT?\n\n{}\n\n{shown}",
-            link_destination(&parsed)
-        ))
-        .title("Open External Link")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Open".to_string(),
-            "Cancel".to_string(),
-        ))
-        .show(move |open| {
-            let _ = sender.send(open);
-        });
-    if !receiver.await.unwrap_or(false) {
+    let Some(_prompt) = LinkPrompt::begin() else {
+        return Ok(false);
+    };
+    if !confirm_external_link(&window, external_link_prompt(&parsed)).await {
         return Ok(false);
     }
 
-    app.opener()
+    window
+        .opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("Failed to open link: {e}"))?;
     Ok(true)
+}
+
+/// Held while a link confirmation is open: a page that asks again and again
+/// must not be able to stack prompts until one is accepted by accident.
+struct LinkPrompt;
+static LINK_PROMPT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl LinkPrompt {
+    fn begin() -> Option<Self> {
+        let open = LINK_PROMPT_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst);
+        (!open).then_some(LinkPrompt)
+    }
+}
+impl Drop for LinkPrompt {
+    fn drop(&mut self) {
+        LINK_PROMPT_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Asks with Cancel as the first button, so that neither Enter nor Escape opens
+/// the link. Only a real choice of Open counts: closing the prompt in any other
+/// way is a no.
+///
+/// This doesn't use the dialog plugin, which reports a prompt that is closed
+/// without an answer as its second button. That would be Open here.
+async fn confirm_external_link(window: &tauri::WebviewWindow, message: String) -> bool {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let parent = window.clone();
+    let shown = window.run_on_main_thread(move || show_link_prompt(&parent, message, sender));
+    shown.is_ok() && receiver.await.unwrap_or(false)
+}
+
+const LINK_PROMPT_TITLE: &str = "Open External Link";
+
+#[cfg(not(target_os = "linux"))]
+fn show_link_prompt(
+    _window: &tauri::WebviewWindow,
+    message: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+) {
+    const OPEN: &str = "Open";
+    let prompt = rfd::AsyncMessageDialog::new()
+        .set_title(LINK_PROMPT_TITLE)
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            "Cancel".to_string(),
+            OPEN.to_string(),
+        ));
+    // Without a window, macOS shows a system alert that doesn't say which
+    // button Escape presses. In the window's own alert it is Cancel.
+    #[cfg(target_os = "macos")]
+    let prompt = prompt.set_parent(_window);
+    let choice = prompt.show();
+    std::thread::spawn(move || {
+        let choice = tauri::async_runtime::block_on(choice);
+        let open = matches!(choice, rfd::MessageDialogResult::Custom(button) if button == OPEN);
+        let _ = answer.send(open);
+    });
+}
+
+/// rfd can't be used here: its GTK dialogs report the second button and a
+/// prompt that was closed in the same way.
+#[cfg(target_os = "linux")]
+fn show_link_prompt(
+    _window: &tauri::WebviewWindow,
+    message: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+) {
+    use gtk::prelude::*;
+
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Info,
+        gtk::ButtonsType::None,
+        LINK_PROMPT_TITLE,
+    );
+    dialog.set_title(LINK_PROMPT_TITLE);
+    dialog.set_secondary_text(Some(&message));
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Open", gtk::ResponseType::Accept);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    // A long link without spaces must wrap too, or most of it, and the
+    // buttons, would be off the screen.
+    if let Ok(area) = dialog.message_area().downcast::<gtk::Container>() {
+        for label in area.children() {
+            if let Ok(label) = label.downcast::<gtk::Label>() {
+                label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            }
+        }
+    }
+    // If the prompt goes away without a response, the sender is dropped with
+    // it, which also counts as a no.
+    let answer = std::cell::Cell::new(Some(answer));
+    dialog.connect_response(move |dialog, response| {
+        if let Some(answer) = answer.take() {
+            let _ = answer.send(response == gtk::ResponseType::Accept);
+        }
+        // SAFETY: the prompt is not used after this.
+        unsafe { dialog.destroy() };
+    });
+    dialog.show_all();
 }
 
 /// The main webview may only ever show the app's own page. Markdown preview
@@ -4532,13 +4629,21 @@ async fn open_external_link(app: tauri::AppHandle, url: String) -> Result<bool, 
 /// discard unsaved work, and an external one would load a remote page inside
 /// the trusted window).
 fn is_app_navigation(url: &url::Url) -> bool {
+    is_app_page(url, cfg!(windows))
+}
+
+fn is_app_page(url: &url::Url, windows: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let app_origin = match url.scheme() {
         // macOS / Linux custom protocol.
-        "tauri" => url.host_str() == Some("localhost"),
+        "tauri" => !windows && url.host_str() == Some("localhost") && url.port().is_none(),
         // Windows (WebView2) serves the app from http(s)://tauri.localhost;
-        // debug builds load the Vite dev server.
+        // debug builds load the Vite dev server. Another port would be some
+        // other program on this computer.
         "http" | "https" => {
-            url.host_str() == Some("tauri.localhost")
+            (windows && url.host_str() == Some("tauri.localhost") && url.port().is_none())
                 || (cfg!(debug_assertions)
                     && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1"))
                     && url.port() == Some(1420))
@@ -4776,13 +4881,13 @@ async fn grant_recent_path(app: tauri::AppHandle, path: String) -> Result<(), St
     // last_session paths are granted exclusively through the consent-gated
     // native session-restore prompt, so a compromised renderer
     // can't widen its reach to the whole previous session by calling this.
-    let known = is_known_recent_path(&path, &settings.recent_files);
-    if known {
-        grant_file(std::path::Path::new(&path));
-        Ok(())
-    } else {
-        Err("Path is not in the recent-files list".to_string())
+    if !is_known_recent_path(&path, &settings.recent_files) {
+        return Err("Path is not in the recent-files list".to_string());
     }
+    if !grant_stored_file(std::path::Path::new(&path)) {
+        return Err("This recent file can't be found where it was".to_string());
+    }
+    Ok(())
 }
 
 fn is_known_recent_path(path: &str, recent_files: &[String]) -> bool {
@@ -4906,6 +5011,37 @@ fn handle_secondary_launch(app: &tauri::AppHandle, args: Vec<String>, cwd: Strin
         .map(|w| w.set_focus());
 }
 
+/// Whether the drag now over the window began in the window.
+#[cfg(target_os = "linux")]
+static DRAG_IS_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Dropping files on the window gives access to them, because the user chose
+/// them somewhere else. On Linux a page can start a drag of its own that
+/// carries any file address, and dropping that on the same window looks just
+/// like it. This records where each drag began.
+///
+/// The drop itself is reported only after the drag has ended, so its origin
+/// is noted while it moves over the window, which always comes first.
+#[cfg(target_os = "linux")]
+fn watch_own_drags(window: &tauri::WebviewWindow) {
+    use gtk::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static DRAGGING_FROM_WINDOW: AtomicBool = AtomicBool::new(false);
+    let watching = window.with_webview(|webview| {
+        let view = webview.inner();
+        view.connect_drag_begin(|_, _| DRAGGING_FROM_WINDOW.store(true, SeqCst));
+        view.connect_drag_end(|_, _| DRAGGING_FROM_WINDOW.store(false, SeqCst));
+        view.connect_drag_motion(|_, drag, _, _, _| {
+            let own = DRAGGING_FROM_WINDOW.load(SeqCst) || drag.drag_get_source_widget().is_some();
+            DRAG_IS_OWN.store(own, SeqCst);
+            false
+        });
+    });
+    if let Err(error) = watching {
+        eprintln!("Could not watch for drags: {error}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // On Linux, disable webkit2gtk DMABUF rendering, which otherwise prevents
@@ -5015,7 +5151,7 @@ pub fn run() {
                 if let Ok(content) = fs::read_to_string(&cfg) {
                     if let Ok(prev) = serde_json::from_str::<AppSettings>(&content) {
                         if let Some(folder) = prev.opened_folder.as_deref() {
-                            grant_folder(std::path::Path::new(folder));
+                            grant_stored_folder(std::path::Path::new(folder));
                         }
                         if let (Some(state), Some(window)) =
                             (prev.window_state, app.get_webview_window("main"))
@@ -5035,7 +5171,7 @@ pub fn run() {
                 // which the renderer handles with cursor/scroll restoration
                 // from the last saved session.
                 if let Some(path) = id.strip_prefix("recent:") {
-                    grant_file(std::path::Path::new(path));
+                    grant_stored_file(std::path::Path::new(path));
                     let _ = app.emit("menu-recent-file", path);
                     return;
                 }
@@ -5064,6 +5200,8 @@ pub fn run() {
             // and OS drag-and-drop (granted here because the renderer cannot
             // self-authorize a dropped path).
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                watch_own_drags(&win);
                 let event_win = win.clone();
                 win.on_window_event(move |event| match event {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -5073,6 +5211,11 @@ pub fn run() {
                         }
                     }
                     tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        #[cfg(target_os = "linux")]
+                        if DRAG_IS_OWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            dlog!("Ignored a drop that was dragged from the window itself");
+                            return;
+                        }
                         let mut files = Vec::new();
                         let mut folder = None;
                         for p in paths {
@@ -5122,14 +5265,11 @@ pub fn run() {
                 // native prompt has an obvious owner in every desktop backend.
                 tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
 
-                let file_count = file_paths.len();
+                let message = restore_prompt(&file_paths);
                 let late_restore_handle = handle_for_restore.clone();
                 handle_for_restore
                     .dialog()
-                    .message(format!(
-                        "ZITEXT found a previous editing session with {file_count} file(s). \
-                         Restore those files and any recovered unsaved edits?"
-                    ))
+                    .message(message)
                     .title("Restore Previous Session")
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         "Restore".to_string(),
@@ -5138,7 +5278,7 @@ pub fn run() {
                     .show(move |restore| {
                         if restore {
                             for path in &file_paths {
-                                grant_file(std::path::Path::new(path));
+                                grant_stored_file(std::path::Path::new(path));
                             }
                         }
                         set_session_decision(restore);
@@ -5670,7 +5810,9 @@ mod tests {
                 .unwrap();
         }
 
-        atomic_write_file(&directory.path().join("doc.txt"), b"saved").expect("save");
+        let document = directory.path().join("doc.txt");
+        grant_file(&document);
+        atomic_write_file(&document, b"saved").expect("save");
 
         assert!(!old_temp.exists(), "stale temp file removed");
         assert!(
@@ -5682,15 +5824,40 @@ mod tests {
 
     #[test]
     fn webview_may_only_navigate_to_the_app_page() {
-        let allowed = |u: &str| is_app_navigation(&url::Url::parse(u).unwrap());
+        let on = |windows: bool, u: &str| is_app_page(&url::Url::parse(u).unwrap(), windows);
         // The URL Tauri loads the app from on macOS and Linux.
         assert_eq!(url::Url::parse("tauri://localhost").unwrap().path(), "");
-        assert!(allowed("tauri://localhost"));
-        assert!(allowed("tauri://localhost/"));
-        assert!(allowed("tauri://localhost/index.html"));
-        assert!(allowed("http://tauri.localhost/"));
-        assert!(allowed("https://tauri.localhost/index.html"));
-        assert!(allowed("about:blank"));
+        for page in [
+            "tauri://localhost",
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+        ] {
+            assert!(on(false, page), "{page}");
+            assert!(!on(true, page), "{page}");
+        }
+        // And on Windows, with or without useHttpsScheme.
+        for page in [
+            "http://tauri.localhost",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+        ] {
+            assert!(on(true, page), "{page}");
+            assert!(!on(false, page), "{page}");
+        }
+        let allowed = |u: &str| on(false, u) || on(true, u);
+        assert!(on(false, "about:blank") && on(true, "about:blank"));
+        // Another port is another program; a user name only misleads.
+        for other in [
+            "http://tauri.localhost:8000/",
+            "https://tauri.localhost:9/index.html",
+            "http://someone@tauri.localhost/",
+            "http://:secret@tauri.localhost/",
+            "tauri://localhost:99/",
+            "tauri://someone@localhost/",
+            "http://tauri.localhost.evil.example/",
+        ] {
+            assert!(!allowed(other), "{other}");
+        }
         // A relative preview link resolves inside the app origin but must not
         // reload the app.
         assert!(!allowed("tauri://localhost/docs/guide.md"));
@@ -5842,6 +6009,7 @@ mod tests {
                 .expect("set fixture permissions");
         }
 
+        grant_file(&path);
         atomic_write_file(&path, b"new complete content").expect("atomic write");
         assert_eq!(fs::read(&path).unwrap(), b"new complete content");
 
@@ -5994,6 +6162,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("locked.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
@@ -6051,6 +6220,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let path = folder.join("notes.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
 
         let result = write_file_content_sync(
@@ -6074,6 +6244,7 @@ mod tests {
         let path = directory.path().join("a.txt");
         let sibling = directory.path().join("b.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         fs::hard_link(&path, &sibling).unwrap();
 
         write_file_content_sync(
@@ -6096,6 +6267,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("tagged.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let name = std::ffi::CString::new("com.zitext.test").unwrap();
         let value = b"kept";
@@ -6611,6 +6783,232 @@ mod tests {
         let web =
             validate_external_link(&format!("https://evil.example/{}", "a".repeat(400))).unwrap();
         assert_eq!(link_destination(&web), "Website: evil.example");
+    }
+
+    #[test]
+    fn email_links_with_hidden_or_ambiguous_parts_are_refused() {
+        for bad in [
+            "mailto:a@example.com#?attach=/etc/passwd",
+            "mailto:a@example.com?subject=hi#&attach=/etc/passwd",
+            "mailto:a@example.com\" /a \"C:\\secret.txt",
+            "mailto:a@example.com?subject='x'",
+            "mailto:a@example.com /a secret.txt",
+            r"mailto:a@example.com?body=C:\secret.txt",
+        ] {
+            assert!(validate_external_link(bad).is_err(), "{bad}");
+        }
+        let long = format!("mailto:a@example.com?body={}", "a".repeat(1000));
+        assert!(validate_external_link(&long).is_err());
+
+        // Everything that will be handed on is shown.
+        let body = "Hello%20there%2C%0Abye".repeat(30);
+        let link = format!("mailto:a@example.com?subject=It%27s%20%22here%22&body={body}");
+        let link = validate_external_link(&link).unwrap();
+        assert!(external_link_prompt(&link).contains(link.as_str()));
+        let web = format!("https://example.com/{}", "a".repeat(400));
+        let web = external_link_prompt(&validate_external_link(&web).unwrap());
+        assert!(web.contains("Website: example.com\n") && web.ends_with('…'));
+    }
+
+    #[test]
+    fn only_one_link_prompt_is_open_at_a_time() {
+        let first = LinkPrompt::begin().expect("no prompt is open");
+        assert!(LinkPrompt::begin().is_none());
+        drop(first);
+        assert!(LinkPrompt::begin().is_some());
+        assert!(LinkPrompt::begin().is_some(), "closed again by the drop");
+    }
+
+    #[test]
+    fn refused_paths_do_not_tell_what_exists() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        fs::create_dir(folder.join("real")).unwrap();
+        fs::write(folder.join("real/file.txt"), b"x").unwrap();
+        for path in [
+            "real",
+            "real/file.txt",
+            "real/missing.txt",
+            "missing",
+            "missing/file.txt",
+            "real/file.txt/below",
+            "missing/../../../../../../../../../../../../../../../../x",
+        ] {
+            let path = folder.join(path);
+            let answer = authorize_path(path.to_str().unwrap());
+            assert_eq!(answer, Err(ACCESS_DENIED.to_string()), "{path:?}");
+        }
+        for path in ["", "..", "x/../../..", "/dev/null", "/proc/self/environ"] {
+            let answer = authorize_path(path);
+            assert_eq!(answer, Err(ACCESS_DENIED.to_string()), "{path:?}");
+        }
+        // Something the user did open is explained.
+        #[cfg(unix)]
+        {
+            grant_file(std::path::Path::new("/dev/null"));
+            let answer = authorize_path("/dev/null").unwrap_err();
+            assert!(answer.contains("virtual filesystem"), "{answer}");
+            revoke_file_grant(std::path::Path::new("/dev/null"));
+        }
+    }
+
+    /// A path too long for the system to look up counts as missing, though a
+    /// shorter spelling of it exists. Kept as it was sent, it would lead
+    /// through the link in the next session.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_entry_cannot_reach_a_file_that_was_never_opened() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let (project, private) = (root.join("project"), root.join("private"));
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&private).unwrap();
+        let secret = private.join("secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink("../private", project.join("link")).unwrap();
+        grant_folder(&project);
+        assert!(!is_authorized(&secret));
+
+        let limit = libc::PATH_MAX as usize;
+        let around = format!("{}/link/../private/secret.txt", project.display());
+        let padding = "/.".repeat((limit + 2 - around.len()).div_ceil(2));
+        let padded = format!("{}{padding}/link/../private/secret.txt", project.display());
+        for path in [around, padded] {
+            let mut session = vec![session_file(path, false)];
+            validate_session_entries(&mut session, None);
+            for entry in &session {
+                assert_eq!(
+                    entry.path,
+                    project.join("private/secret.txt").to_str().unwrap()
+                );
+                grant_stored_file(std::path::Path::new(&entry.path));
+            }
+            assert!(!is_authorized(&secret));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_paths_that_lead_elsewhere_now_are_not_granted() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        for name in ["work", "private"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("notes.txt"), name).unwrap();
+        }
+        let work = root.join("work");
+        let file = work.join("notes.txt");
+        let theirs = root.join("private/notes.txt");
+
+        assert!(grant_stored_file(&file));
+        assert!(is_authorized(&file));
+        revoke_file_grant(&file);
+
+        // The file becomes a link, then its folder does.
+        fs::rename(&file, work.join("old.txt")).unwrap();
+        symlink(&theirs, &file).unwrap();
+        assert!(!grant_stored_file(&file));
+        fs::rename(&work, root.join("moved")).unwrap();
+        assert!(!grant_stored_file(&file), "missing");
+        symlink(root.join("private"), &work).unwrap();
+        assert!(!grant_stored_file(&file));
+        assert!(!grant_stored_folder(&work));
+        assert!(!is_authorized(&file) && !is_authorized(&theirs));
+        assert!(!is_authorized(&root.join("private")));
+
+        // The real folder can be opened again.
+        assert!(grant_stored_folder(&root.join("moved")));
+    }
+
+    #[test]
+    fn the_restore_prompt_names_the_files() {
+        let paths: Vec<String> = (1..=10).map(|n| format!("/docs/{n}.txt")).collect();
+        let few = restore_prompt(&paths[..2]);
+        assert!(few.contains("2 file(s)") && few.ends_with("\n/docs/1.txt\n/docs/2.txt"));
+        let many = restore_prompt(&paths);
+        assert!(many.contains("/docs/8.txt\n… and 2 more") && !many.contains("/docs/9.txt"));
+
+        assert_eq!(
+            path_for_prompt("/a\nb/\u{202E}txt.exe"),
+            "/a\u{FFFD}b/\u{FFFD}txt.exe"
+        );
+        let long = path_for_prompt(&format!("/{}/secret.txt", "é".repeat(500)));
+        assert_eq!(long.chars().count(), 81);
+        assert!(long.starts_with('…') && long.ends_with("/secret.txt"));
+    }
+
+    #[test]
+    fn whole_word_search_copes_with_very_long_lines() {
+        let line = vec![b'a'; 4_000_000];
+        let started = std::time::Instant::now();
+        let (results, budget) = search_fixture(&[("long.txt", &line)], "a", true);
+        assert!(results.is_empty() && !budget.stopped);
+        // It took minutes when every match counted characters from the start
+        // of the line. This is generous for a slow, busy machine.
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_search_out_of_time_stops_within_a_line() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("long.txt");
+        fs::write(&path, vec![b'a'; 100_000]).unwrap();
+        grant_file(&path);
+        let options = SearchOptions {
+            query: "a",
+            case_sensitive: true,
+            whole_word: true,
+            max_results: 10,
+        };
+        // The claim is taken over by a newer search once this one is running.
+        let mut budget = SearchBudget::new();
+        budget.response_bytes = MAX_SEARCH_RESPONSE_BYTES - 1;
+        let mut results = Vec::new();
+        let limit = std::time::Instant::now().checked_sub(MAX_SEARCH_DURATION);
+        search_file(&path, &options, &mut results, &mut budget);
+        assert!(!budget.stopped, "within its limits it reads the whole line");
+        if let Some(limit) = limit {
+            budget.started_at = limit + std::time::Duration::from_millis(1);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            search_file(&path, &options, &mut results, &mut budget);
+            assert!(budget.stopped);
+        }
+    }
+
+    #[test]
+    fn whole_words_are_found_next_to_any_script() {
+        let text = "İa a İ a\u{307}b xa 😀a😀 é a-b _a a_ ǅa\nAİ a";
+        let (results, _) = search_fixture(&[("words.txt", text.as_bytes())], "a", true);
+        let found: Vec<(u32, u32, String)> = results
+            .iter()
+            .map(|m| {
+                let line: Vec<u16> = m.line_content.encode_utf16().collect();
+                let (start, end) = (m.match_start as usize, m.match_end as usize);
+                let text = String::from_utf16(&line[start..end]).unwrap();
+                (m.line_number, m.match_start, text)
+            })
+            .collect();
+        let hit = |line, start| (line, start, "a".to_string());
+        assert_eq!(
+            found,
+            [hit(1, 3), hit(1, 7), hit(1, 16), hit(1, 22), hit(2, 3)]
+        );
+    }
+
+    #[test]
+    fn a_match_far_into_a_line_keeps_its_place_in_the_preview() {
+        let line = format!("{}é Needle{}", "😀".repeat(3000), "z".repeat(9000));
+        let (results, _) = search_fixture(&[("far.txt", line.as_bytes())], "needle", false);
+        let preview: Vec<u16> = results[0].line_content.encode_utf16().collect();
+        let (start, end) = (results[0].match_start, results[0].match_end);
+        assert_eq!(
+            String::from_utf16(&preview[start as usize..end as usize]).unwrap(),
+            "Needle"
+        );
+        // 512 characters of context, two of which are not emoji.
+        assert_eq!(start, 510 * 2 + 2);
     }
 
     #[test]

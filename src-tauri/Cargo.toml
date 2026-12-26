@@ -43,12 +43,24 @@ regex = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# To tell a file dropped from outside from a drag that began in the window
+# (see watch_own_drags), and for the link prompt (see show_link_prompt). The
+# version Tauri uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+# The dialog plugin's own backend, for the link prompt (see
+# confirm_external_link). Keep the feature the plugin enables.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+
 # std's by-handle file identity (volume serial / file index / link count) is
 # still gated behind the unstable `windows_by_handle` feature, so the file
 # identity checks below call the Win32 API directly instead.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
 ] }
 

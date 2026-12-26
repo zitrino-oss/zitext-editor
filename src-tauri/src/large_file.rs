@@ -11,9 +11,10 @@
 //! re-checks the path: appended data is indexed (and filtered) incrementally,
 //! and a replaced or truncated file is reopened and indexed from the start.
 
+use crate::save::DocumentFolder;
 use crate::{
-    authorize_path, canonical_form, clean_path, file_identity, open_regular_file_any_size,
-    persist_with_retry, sweep_stale_temp_files, FILE_WRITE_LOCK, TEMP_WRITE_PREFIX,
+    authorize_path, canonical_form, clean_path, file_identity, grant_covers,
+    open_regular_file_any_size, FILE_WRITE_LOCK,
 };
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,8 @@ const NOT_OPEN: &str = "This file is no longer open in the viewer.";
 const TOO_MANY_OPEN: &str = "Too many large files are open. Close one first.";
 const BAD_TIME: &str = "Couldn't read that time. Use a format like 2026-10-07 14:30:00.";
 const TIME_SEARCH_TOO_LONG: &str = "Looking for that time took too long. The file may have no timestamps ZITEXT can read, or may not be in time order.";
+const LINE_TOO_LONG: &str =
+    "A line in this file is too long to search past in the time a search may take.";
 const SAME_AS_SOURCE: &str = "Choose a different file than the one being viewed.";
 
 // ---------------------------------------------------------------------------
@@ -443,6 +446,23 @@ struct LineMeta {
     /// Length without the `\n` or `\r\n` terminator.
     content_len: u64,
     terminated: bool,
+    /// The scanner was told to stop inside this line. Its kept text is
+    /// complete; where it ends is not known.
+    cut: bool,
+}
+
+/// When to give up on a line that never seems to end.
+#[derive(Clone, Copy, Default)]
+struct Stop<'a> {
+    cancel: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl Stop<'_> {
+    fn now(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 /// Reads lines forward from an offset, keeping at most `keep` bytes of each
@@ -459,6 +479,7 @@ struct LineScanner<'a> {
     /// The start of the current line, terminator included, up to `keep + 2`
     /// bytes (enough to see a `\r\n` right after the kept text).
     raw: Vec<u8>,
+    stop: Stop<'a>,
 }
 
 impl<'a> LineScanner<'a> {
@@ -472,7 +493,15 @@ impl<'a> LineScanner<'a> {
             end,
             keep,
             raw: Vec::new(),
+            stop: Stop::default(),
         }
+    }
+
+    /// Checked at every read once the text of a line that is kept has been
+    /// read, so a line of many gigabytes can't hold up the scan.
+    fn stopping(mut self, stop: Stop<'a>) -> Self {
+        self.stop = stop;
+        self
     }
 
     fn next_line(&mut self) -> io::Result<Option<LineMeta>> {
@@ -482,8 +511,13 @@ impl<'a> LineScanner<'a> {
         let mut raw_len = 0u64;
         let mut last_content_byte = None;
         let mut terminated = false;
+        let mut cut = false;
         loop {
             if self.pos == self.len {
+                if self.raw.len() >= cap && self.stop.now() {
+                    cut = true;
+                    break;
+                }
                 let next = self.buf_offset + self.len as u64;
                 if next >= self.end {
                     break;
@@ -536,6 +570,7 @@ impl<'a> LineScanner<'a> {
             raw_len,
             content_len,
             terminated,
+            cut,
         }))
     }
 
@@ -566,6 +601,9 @@ struct LineCursor<'a> {
     scanner: Option<LineScanner<'a>>,
     /// The number of the line the scanner returns next.
     next_number: u64,
+    stop: Stop<'a>,
+    /// The last line was cut, so where the next one starts is not known.
+    lost: bool,
 }
 
 impl<'a> LineCursor<'a> {
@@ -579,7 +617,14 @@ impl<'a> LineCursor<'a> {
             buffer,
             scanner: None,
             next_number: 0,
+            stop: Stop::default(),
+            lost: false,
         }
+    }
+
+    fn stopping(mut self, stop: Stop<'a>) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Positions the cursor so `next` returns line `target`. False when the
@@ -590,20 +635,19 @@ impl<'a> LineCursor<'a> {
         }
         let block = target / CHECKPOINT_LINES;
         let block_start = block * CHECKPOINT_LINES;
-        let reuse =
-            self.scanner.is_some() && self.next_number <= target && block_start <= self.next_number;
+        let reuse = self.scanner.is_some()
+            && !self.lost
+            && self.next_number <= target
+            && block_start <= self.next_number;
         if !reuse {
             let Some(offset) = self.epoch.checkpoint(block) else {
                 return Ok(false);
             };
-            self.scanner = Some(LineScanner::new(
-                &self.epoch.file,
-                offset,
-                self.end,
-                self.buffer,
-                self.keep,
-            ));
+            let scanner =
+                LineScanner::new(&self.epoch.file, offset, self.end, self.buffer, self.keep);
+            self.scanner = Some(scanner.stopping(self.stop));
             self.next_number = block_start;
+            self.lost = false;
         }
         while self.next_number < target {
             if self.next()?.is_none() {
@@ -620,6 +664,9 @@ impl<'a> LineCursor<'a> {
         if self.scanner.is_none() && !self.seek(self.next_number)? {
             return Ok(None);
         }
+        if self.lost {
+            return Err(LINE_TOO_LONG.to_string());
+        }
         let Some(scanner) = self.scanner.as_mut() else {
             return Ok(None);
         };
@@ -627,6 +674,7 @@ impl<'a> LineCursor<'a> {
             Some(line) => {
                 let number = self.next_number;
                 self.next_number += 1;
+                self.lost = line.cut;
                 Ok(Some((number, line)))
             }
             None => Ok(None),
@@ -663,7 +711,10 @@ fn read_display_lines(
     epoch: &Epoch,
     numbers: impl IntoIterator<Item = u64>,
 ) -> Result<Vec<LogLine>, String> {
-    let mut cursor = LineCursor::new(epoch, DISPLAY_KEEP, READ_BUFFER);
+    let mut cursor = LineCursor::new(epoch, DISPLAY_KEEP, READ_BUFFER).stopping(Stop {
+        cancel: Some(&epoch.cancel),
+        deadline: None,
+    });
     let mut lines = Vec::new();
     for number in numbers {
         if !cursor.seek(number)? {
@@ -795,14 +846,18 @@ fn filter_pass(job: &FilterJob, frontier: u64) -> Result<(), String> {
         let progress = lock(&job.progress);
         (progress.consumed, progress.complete_lines)
     };
-    let mut scanner = LineScanner::new(&job.epoch.file, start, frontier, SCAN_CHUNK, MATCH_KEEP);
+    let mut scanner = LineScanner::new(&job.epoch.file, start, frontier, SCAN_CHUNK, MATCH_KEEP)
+        .stopping(Stop {
+            cancel: Some(&job.cancel),
+            deadline: None,
+        });
     let stored = lock(&job.progress).matches.len();
     let mut batch = Vec::new();
     let mut consumed = start;
     let mut published_at = start;
     let mut tail = None;
     while let Some(line) = scanner.next_line().map_err(read_error)? {
-        if job.cancel.load(Ordering::Relaxed) {
+        if line.cut || job.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let number = u32::try_from(line_number).map_err(|_| too_many_lines_to_filter())?;
@@ -1173,13 +1228,20 @@ fn parse_time_target(text: &str) -> Option<TimeTarget> {
     parse_timestamp(text).map(TimeTarget::Full)
 }
 
+fn until(deadline: Instant) -> Stop<'static> {
+    Stop {
+        cancel: None,
+        deadline: Some(deadline),
+    }
+}
+
 fn first_timestamp(epoch: &Epoch, deadline: Instant) -> Result<Option<TimeKey>, String> {
-    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK);
+    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK).stopping(until(deadline));
     while let Some((number, line)) = cursor.next()? {
         if let Some(found) = parse_timestamp(cursor.scanner().content(&line)) {
             return Ok(Some(found));
         }
-        if number.is_multiple_of(256) && Instant::now() >= deadline {
+        if line.cut || (number.is_multiple_of(256) && Instant::now() >= deadline) {
             return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
@@ -1198,6 +1260,9 @@ fn block_sample(cursor: &mut LineCursor, block: u64) -> Result<Option<TimeKey>, 
         }
         if let Some(found) = parse_timestamp(cursor.scanner().content(&line)) {
             return Ok(Some(found));
+        }
+        if line.cut {
+            return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
     Ok(None)
@@ -1225,7 +1290,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
             }
         }
     };
-    let mut sampler = LineCursor::new(epoch, TIMESTAMP_KEEP, READ_BUFFER);
+    let mut sampler = LineCursor::new(epoch, TIMESTAMP_KEEP, READ_BUFFER).stopping(until(deadline));
     let blocks = sampler.count.div_ceil(CHECKPOINT_LINES);
     // Invariant: block `low - 1` (if any) has a sample before the target, and
     // blocks from `high` on start at or after it (or have no sample, which is
@@ -1242,7 +1307,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
         }
     }
     let start = low.saturating_sub(1) * CHECKPOINT_LINES;
-    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK);
+    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK).stopping(until(deadline));
     if !cursor.seek(start)? {
         return Ok(None);
     }
@@ -1252,7 +1317,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
                 return Ok(Some(number));
             }
         }
-        if number.is_multiple_of(256) && Instant::now() >= deadline {
+        if line.cut || (number.is_multiple_of(256) && Instant::now() >= deadline) {
             return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
@@ -1274,7 +1339,7 @@ fn search_in(
     budget: Duration,
 ) -> Result<SearchHit, String> {
     let deadline = Instant::now() + budget;
-    let mut cursor = LineCursor::new(epoch, MATCH_KEEP, SCAN_CHUNK);
+    let mut cursor = LineCursor::new(epoch, MATCH_KEEP, SCAN_CHUNK).stopping(until(deadline));
     let count = cursor.count;
     let not_found = SearchHit {
         line: None,
@@ -1298,7 +1363,7 @@ fn search_in(
                     stopped_at: None,
                 });
             }
-            if number.is_multiple_of(64) && Instant::now() >= deadline {
+            if line.cut || (number.is_multiple_of(64) && Instant::now() >= deadline) {
                 return Ok(SearchHit {
                     line: None,
                     stopped_at: Some(number),
@@ -1529,27 +1594,20 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     if same_path || same_file {
         return Err(SAME_AS_SOURCE.to_string());
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| "The export destination has no folder.".to_string())?;
 
     // Written beside the destination and renamed over it, so a failed export
     // never leaves a half-written file under the chosen name. The rename
     // replaces the directory entry itself and never follows a link there.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMP_WRITE_PREFIX);
-    #[cfg(unix)]
-    if existing.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let temp = builder
-        .tempfile_in(parent)
+    let folder = DocumentFolder::open(&destination, grant_covers)?;
+    let original = folder.original()?;
+    let temp = folder
+        .create_temp(original.is_some())
         .map_err(|e| format!("Couldn't create the exported file: {e}"))?;
-    if let Some(metadata) = &existing {
-        temp.as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|e| format!("Couldn't keep the file's permissions: {e}"))?;
+    if let Some(original) = &original {
+        if !original.copy_access_to(&temp) {
+            let reason = "its permissions can't be kept. Export to a new file instead.";
+            original.restrict_access_of(&temp, &io::Error::other(reason))?;
+        }
     }
     let mut out = io::BufWriter::with_capacity(SCAN_CHUNK, temp);
     let written = export_selection(&session, selection, &mut out)?;
@@ -1561,13 +1619,11 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     let _write_guard = FILE_WRITE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .blocking_lock();
-    persist_with_retry(temp, &destination)
+    folder
+        .publish(temp)
         .map_err(|e| format!("Couldn't replace the destination file: {e}"))?;
-    #[cfg(unix)]
-    {
-        let _ = File::open(parent).and_then(|directory| directory.sync_all());
-    }
-    sweep_stale_temp_files(parent);
+    let _ = folder.sync();
+    folder.sweep();
     Ok(written)
 }
 
@@ -1907,6 +1963,7 @@ pub async fn large_file_close(id: u64) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::grant_folder;
+    use crate::TEMP_WRITE_PREFIX;
     use std::path::Path;
 
     /// The registry is shared by the whole process, and the session cap test
@@ -2537,6 +2594,64 @@ mod tests {
             }
         );
         assert!(search_sync(id, Some(0), false, &regex_rule("[")).is_err());
+    }
+
+    #[test]
+    fn a_line_that_never_ends_can_be_stopped() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("endless.log");
+        // A line of a terabyte that takes up no disk space.
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"start").unwrap();
+        file.set_len(1 << 40).unwrap();
+        let file = File::open(&path).unwrap();
+        let cancel = AtomicBool::new(true);
+        for stop in [
+            until(Instant::now()),
+            Stop {
+                cancel: Some(&cancel),
+                deadline: None,
+            },
+        ] {
+            let mut scanner =
+                LineScanner::new(&file, 0, 1 << 40, SCAN_CHUNK, MATCH_KEEP).stopping(stop);
+            let line = scanner.next_line().unwrap().unwrap();
+            assert!(line.cut && !line.terminated);
+            assert_eq!(scanner.content(&line).len(), MATCH_KEEP);
+            assert!(scanner.content(&line).starts_with(b"start"));
+        }
+    }
+
+    #[test]
+    fn a_search_gives_up_inside_a_huge_line() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("huge.log");
+        let mut text = b"first\nneedle ".to_vec();
+        text.resize(text.len() + 8 * SCAN_CHUNK, b'x');
+        text.extend(b"\nlast\n");
+        fs::write(&path, &text).unwrap();
+        let (opened, _) = open_indexed(&path);
+        let epoch = current_epoch(&session(opened.0).unwrap());
+        let search = |pattern: &str, from: Option<u64>, budget: Duration| {
+            let rule = compile_rule(&rule(pattern)).unwrap().unwrap();
+            search_in(&epoch, from, false, &rule, budget)
+        };
+        let enough = Duration::from_secs(60);
+        assert_eq!(search("last", Some(0), enough).unwrap().line, Some(2));
+        // The start of the huge line is still searched before giving up.
+        let found = search("needle", Some(0), Duration::ZERO).unwrap();
+        assert_eq!(found.line, Some(1));
+        let stopped = search("last", Some(0), Duration::ZERO).unwrap();
+        assert_eq!((stopped.line, stopped.stopped_at), (None, Some(1)));
+        // Going on from there means getting past it, which has a limit too.
+        assert_eq!(
+            search("last", Some(1), Duration::ZERO).map(|hit| hit.line),
+            Err(LINE_TOO_LONG.to_string())
+        );
+        // Showing the lines around it has no time limit.
+        assert_eq!(texts(&all_lines(opened.0))[2], "last");
     }
 
     #[test]
