@@ -307,6 +307,76 @@ fn strip_unc_prefix(p: PathBuf) -> PathBuf {
     p
 }
 
+/// The server and share a Windows path connects to, in lower case, for every
+/// spelling Windows accepts (`\\server\share\x`, `//server/share/x`,
+/// `\\?\UNC\server\share\x`), or the namespace of a device path
+/// (`\\.\pipe\x`). None for an ordinary local path, `\\?\C:\x` included.
+fn network_root(path: &str) -> Option<String> {
+    let path = path.replace('/', r"\").to_lowercase();
+    let (device, rest) = match path.strip_prefix(r"\??\") {
+        Some(rest) => (true, rest),
+        None => {
+            let rest = path.strip_prefix(r"\\")?;
+            match rest.strip_prefix(r"?\").or(rest.strip_prefix(r".\")) {
+                Some(rest) => (true, rest),
+                None => (false, rest),
+            }
+        }
+    };
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    if device {
+        // Windows resolves ".." here even past the drive or server the path
+        // starts with (`\\.\C:\..\UNC\server\share`), so such a path only
+        // ever stands for itself.
+        let climbs = |part: &str| part.len() > 1 && part.chars().all(|c| c == '.' || c == ' ');
+        if parts.clone().any(climbs) {
+            return Some(path);
+        }
+        let namespace = parts.next().unwrap_or_default();
+        if matches!(namespace.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            return None;
+        }
+        if namespace != "unc" {
+            return Some(format!(r"\\?\{namespace}"));
+        }
+    }
+    let server = parts.next().unwrap_or_default();
+    let share = parts.next().unwrap_or_default();
+    Some(format!(r"\\{server}\{share}"))
+}
+
+/// Network roots of everything granted so far. Kept when a grant ends: the
+/// user already connected to that server in this session.
+static KNOWN_NETWORK_ROOTS: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+/// Called when a grant is issued, with the path as given and its canonical
+/// form (a mapped drive or DFS path leads to a differently named server).
+fn remember_network_root(path: &std::path::Path) {
+    if let Some(root) = network_root(&path.to_string_lossy()) {
+        if let Ok(mut known) = KNOWN_NETWORK_ROOTS.get_or_init(Default::default).lock() {
+            known.insert(root);
+        }
+    }
+}
+
+fn is_unknown_network_path(path: &str) -> bool {
+    network_root(path).is_some_and(|root| {
+        !KNOWN_NETWORK_ROOTS
+            .get_or_init(Default::default)
+            .lock()
+            .is_ok_and(|known| known.contains(&root))
+    })
+}
+
+/// Must pass before the filesystem is asked about a path the renderer sent.
+/// On Windows even checking whether `\\server\share\x` exists connects to that
+/// server and signs in to it, so a server the user has not opened anything
+/// from is refused by its name alone.
+fn may_touch(path: &std::path::Path) -> bool {
+    !cfg!(windows) || !is_unknown_network_path(&path.to_string_lossy())
+}
+
 fn grants() -> &'static std::sync::Mutex<Vec<PathGrant>> {
     FILE_GRANTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
@@ -316,6 +386,8 @@ fn grant_file(path: &std::path::Path) {
     let Some(canonical) = canonical_form(path) else {
         return;
     };
+    remember_network_root(path);
+    remember_network_root(&canonical);
     if let Ok(mut g) = grants().lock() {
         if !g.iter().any(|x| !x.recursive && x.canonical == canonical) {
             g.push(PathGrant {
@@ -332,6 +404,8 @@ fn grant_folder(path: &std::path::Path) {
     let Some(canonical) = canonical_form(path) else {
         return;
     };
+    remember_network_root(path);
+    remember_network_root(&canonical);
     if let Ok(mut g) = grants().lock() {
         if !g.iter().any(|x| x.recursive && x.canonical == canonical) {
             g.push(PathGrant {
@@ -370,14 +444,14 @@ fn authorize_path(path: &str) -> Result<PathBuf, String> {
                  Use Save As to save it somewhere else."
             ));
         }
-        return Err(
-            "Access denied: this path has not been opened or saved in this session. \
-             Open it via File → Open or by dragging it into the window."
-                .to_string(),
-        );
+        return Err(ACCESS_DENIED.to_string());
     }
     Ok(validated)
 }
+
+const ACCESS_DENIED: &str =
+    "Access denied: this path has not been opened or saved in this session. \
+     Open it via File → Open or by dragging it into the window.";
 
 const PARENT_MISSING: &str = "ZITEXT_PARENT_MISSING";
 
@@ -405,7 +479,11 @@ fn granted_but_folder_missing(path: &std::path::Path) -> bool {
 /// access.
 #[tauri::command]
 fn release_folder_access(folder: String, keep_paths: Vec<String>) {
-    let Some(canonical) = canonical_form(std::path::Path::new(&folder)) else {
+    let folder = std::path::Path::new(&folder);
+    if !may_touch(folder) {
+        return;
+    }
+    let Some(canonical) = canonical_form(folder) else {
         return;
     };
     for path in keep_paths.iter().take(MAX_SESSION_FILES * 5) {
@@ -440,6 +518,9 @@ fn revoke_file_grant(path: &std::path::Path) {
 /// If the file exists, it's canonicalized. If not, it checks the path as provided.
 fn validate_path(path: &str) -> Result<PathBuf, String> {
     let path_buf = PathBuf::from(path);
+    if !may_touch(&path_buf) {
+        return Err(ACCESS_DENIED.to_string());
+    }
 
     // Use canonicalize if the path exists to resolve symlinks and relative segments.
     // If it doesn't exist (e.g., when saving a new file), normalize manually to
@@ -2036,7 +2117,9 @@ fn keep_unrestored_entries(
     stored: Vec<SessionFile>,
 ) -> Vec<SessionFile> {
     let key = |path: &str| {
-        canonical_form(std::path::Path::new(path))
+        Some(std::path::Path::new(path))
+            .filter(|path| may_touch(path))
+            .and_then(canonical_form)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string())
     };
@@ -3206,6 +3289,7 @@ fn rename_target(validated_old: &std::path::Path, new_path: &str) -> Result<Path
         .ok_or_else(|| "The file has no parent folder".to_string())?;
     let requested_folder = requested
         .parent()
+        .filter(|parent| may_touch(parent))
         .and_then(canonical_form)
         .ok_or_else(|| "A file can only be renamed within its folder".to_string())?;
     if requested_folder != folder {
@@ -5313,6 +5397,84 @@ mod tests {
         grant_file(&granted);
         assert!(authorize_path(granted.to_str().unwrap()).is_ok());
         assert!(authorize_path(sibling.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn network_roots_are_recognised_in_every_spelling() {
+        for path in [
+            r"\\Server\Share\dir\a.txt",
+            "//server/share/a.txt",
+            r"/\server\share",
+            r"\\server\\share\a.txt",
+            r"\\?\UNC\server\share\a.txt",
+            r"\\.\unc\server\share\a.txt",
+            "//?/UNC/server/share/a.txt",
+            r"\??\UNC\server\share\a.txt",
+        ] {
+            assert_eq!(
+                network_root(path).as_deref(),
+                Some(r"\\server\share"),
+                "{path}"
+            );
+        }
+        // WebDAV and other ports are part of the server name.
+        assert_eq!(
+            network_root(r"\\server@SSL\share\a.txt").as_deref(),
+            Some(r"\\server@ssl\share")
+        );
+        for path in [
+            r"C:\Users\me\a.txt",
+            "C:/Users/me/a.txt",
+            r"\\?\C:\Users\me\a.txt",
+            r"\\.\C:\a.txt",
+            r"\dir\a.txt",
+            r"dir\a.txt",
+            "/home/me/a.txt",
+            "",
+        ] {
+            assert_eq!(network_root(path), None, "{path}");
+        }
+        // Device paths are not local files, whatever they lead to.
+        assert_eq!(
+            network_root(r"\\?\GLOBALROOT\Device\Mup\server\share\x").as_deref(),
+            Some(r"\\?\globalroot")
+        );
+        assert_eq!(
+            network_root(r"\\?\Volume{12-34}\a.txt").as_deref(),
+            Some(r"\\?\volume{12-34}")
+        );
+    }
+
+    #[test]
+    fn only_servers_the_user_opened_something_from_are_known() {
+        // Names of its own: the registry is shared by all tests.
+        let unknown = |path: &str| is_unknown_network_path(path);
+        assert!(unknown(r"\\known.test\docs\a.txt"));
+        remember_network_root(std::path::Path::new(r"\\known.test\docs\a.txt"));
+        assert!(!unknown(r"\\known.test\docs\other\b.txt"));
+        assert!(!unknown(r"\\?\UNC\KNOWN.test\Docs\b.txt"));
+
+        assert!(unknown(r"\\known.test\private\a.txt"));
+        assert!(unknown(r"\\other.test\docs\a.txt"));
+        assert!(unknown(r"\\known.test@SSL\docs\a.txt"));
+        // Device paths can climb from a known server, or a drive, to another.
+        assert!(unknown(
+            r"\\.\UNC\known.test\docs\..\..\other.test\docs\a.txt"
+        ));
+        assert!(unknown(r"//?/C:/../UNC/other.test/docs/a.txt"));
+
+        assert!(!unknown(r"C:\Users\me\a.txt"));
+    }
+
+    /// Reserved names that never resolve, so this passes without a network;
+    /// the refusal must not depend on the lookup failing.
+    #[cfg(windows)]
+    #[test]
+    fn paths_on_unknown_servers_are_refused_without_touching_them() {
+        let path = r"\\server.invalid\share\a.txt";
+        assert!(!may_touch(std::path::Path::new(path)));
+        assert_eq!(validate_path(path), Err(ACCESS_DENIED.to_string()));
+        assert_eq!(authorize_path(path), Err(ACCESS_DENIED.to_string()));
     }
 
     #[test]
