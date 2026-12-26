@@ -194,7 +194,7 @@ jobs:
         run: npm ci
 
       # Tauri doesn't verify the AppImage tools it downloads, so put verified
-      # copies in its cache and block any other download.
+      # copies in its cache and stop it from downloading others from GitHub.
       - name: Install verified AppImage tools
         run: bash scripts/linux-bundle-tools.sh install
 

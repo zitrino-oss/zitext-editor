@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { REQUIRED_JOBS, evaluateRuns } from './verify-release-commit.mjs';
+import { REQUIRED_JOBS, evaluateRuns, selectRuns } from './verify-release-commit.mjs';
 
 const job = (name, conclusion, status = 'completed') => ({ name, status, conclusion });
 const run = (conclusions, status = 'completed') => ({
@@ -41,6 +41,34 @@ describe('evaluateRuns', () => {
         expect(evaluateRuns([failed, passed]).state).toBe('failed');
         expect(evaluateRuns([cancelled, passed]).state).toBe('passed');
         expect(evaluateRuns([cancelled, failed]).state).toBe('failed');
+    });
+});
+
+describe('selectRuns', () => {
+    const sha = 'a'.repeat(40);
+    const ciRun = (run_number, event, head_branch, head_sha = sha) => ({ run_number, event, head_branch, head_sha });
+    const numbers = (runs, refName) => selectRuns(runs, sha, refName).map((run) => run.run_number);
+
+    it('accepts runs on main and on the release tag, newest first', () => {
+        const runs = [
+            ciRun(1, 'push', 'main'),
+            ciRun(3, 'workflow_dispatch', 'v1.2.3'),
+            ciRun(2, 'schedule', 'main'),
+            ciRun(4, 'workflow_dispatch', 'main'),
+        ];
+        expect(numbers(runs, 'v1.2.3')).toEqual([4, 3, 2, 1]);
+    });
+
+    it('ignores runs on another branch or tag, even for the same commit', () => {
+        const runs = [ciRun(1, 'workflow_dispatch', 'topic'), ciRun(2, 'workflow_dispatch', 'v1.2.2'), ciRun(3, 'workflow_dispatch', null)];
+        expect(numbers(runs, 'v1.2.3')).toEqual([]);
+        expect(numbers(runs, '')).toEqual([]);
+        expect(numbers(runs, undefined)).toEqual([]);
+    });
+
+    it('ignores pull request runs and other commits', () => {
+        const runs = [ciRun(1, 'pull_request', 'main'), ciRun(2, 'push', 'main', 'b'.repeat(40))];
+        expect(numbers(runs, 'v1.2.3')).toEqual([]);
     });
 });
 

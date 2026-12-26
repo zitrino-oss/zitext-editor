@@ -1,8 +1,10 @@
 version: 2
-# The cooldown of every entry keeps a new version out until it has been public
-# for a week, because a compromised release is usually noticed and withdrawn
-# within days. It applies to version updates only: Dependabot opens security
-# updates right away.
+# With the cooldown, Dependabot doesn't propose a version until it has been
+# public for a week, because a compromised release is usually noticed and
+# withdrawn within days. For npm this includes the indirect dependencies that an
+# update brings along. For Cargo it doesn't, so check the new versions in
+# Cargo.lock before approving. Security updates have no cooldown: Dependabot
+# opens them right away.
 updates:
   # Frontend dependencies (npm)
   - package-ecosystem: "npm"

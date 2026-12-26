@@ -91,7 +91,10 @@ jobs:
           toolchain: 1.94.0
           components: rustfmt, clippy
 
+      # A manual run can decide whether a commit is released, and it can be started
+      # on any branch or tag. Every branch has a cache of its own, so don't use it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: github.event_name != 'workflow_dispatch'
         with:
           workspaces: src-tauri
 

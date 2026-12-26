@@ -1,8 +1,7 @@
 name: Release Build
 
 # verify-commit ─► audit ─┐
-# dependency-audit ───────┴► build ─► sign-* ─┬► attest
-#                                             └► publish-downloads ─► publish-github-release
+# dependency-audit ───────┴► build ─► sign-* ─► attest ─► publish-downloads ─► publish-github-release
 #
 # The build jobs run third-party code and get no secrets. The jobs that hold
 # secrets run only this repository's own scripts, tools that are part of the
@@ -60,7 +59,7 @@ jobs:
       - name: Verify CI passed for the commit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')"
+        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')" "$REF_NAME"
 
   # ── Dependency audit ────────────────────────────────────────────────
   # Installs and compiles third-party code, so it must never be given a
@@ -163,7 +162,8 @@ jobs:
 
   # ── Sign ────────────────────────────────────────────────────────────
   # Each job takes the files its build job produced, checks them against the
-  # checksums from that job, and gets the credentials of one platform only.
+  # checksums from that job, and gets the credentials of one platform only. It
+  # passes on the files it signed, by name, and nothing else from the build job.
   sign-macos:
     needs: build
     runs-on: macos-latest
@@ -294,18 +294,22 @@ jobs:
         shell: pwsh
         run: |
           $version = "$env:REF_NAME" -replace '^v', ''
-          ./scripts/sign-windows.ps1 "installers/ZITEXT-$version-Windows-x64.msi" "installers/ZITEXT-$version-Windows-x64.exe"
+          $msi = "ZITEXT-$version-Windows-x64.msi"
+          $exe = "ZITEXT-$version-Windows-x64.exe"
+          New-Item -ItemType Directory signed | Out-Null
+          Move-Item "installers/$msi", "installers/$exe" signed
+          ./scripts/sign-windows.ps1 "signed/$msi" "signed/$exe"
 
       - name: Record checksums
         id: checksums
         shell: bash
-        run: bash scripts/release-files.sh output checksums installers/*
+        run: bash scripts/release-files.sh output checksums signed/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-windows
-          path: installers/*
+          path: signed/*
           if-no-files-found: error
 
   sign-linux:
@@ -336,24 +340,27 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           VERSION="${REF_NAME#v}"
-          bash scripts/sign-linux.sh "installers/ZITEXT-$VERSION-Linux-x64.AppImage" "installers/ZITEXT-$VERSION-Linux-amd64.deb"
+          APPIMAGE="ZITEXT-$VERSION-Linux-x64.AppImage"
+          DEB="ZITEXT-$VERSION-Linux-amd64.deb"
+          mkdir signed
+          mv "installers/$APPIMAGE" "installers/$DEB" signed/
+          bash scripts/sign-linux.sh "signed/$APPIMAGE" "signed/$DEB"
 
       - name: Record checksums
         id: checksums
-        run: bash scripts/release-files.sh output checksums installers/*
+        run: bash scripts/release-files.sh output checksums signed/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-linux
-          path: installers/*
+          path: signed/*
           if-no-files-found: error
 
   # ── Build provenance ────────────────────────────────────────────────
   # Publishes a signed statement that these files came out of this workflow run.
-  # It is recorded on GitHub, not in the files. Publishing does not wait for it:
-  # if it fails, the release is still complete, and re-running this job adds the
-  # statement.
+  # It is recorded on GitHub, not in the files. SECURITY.md promises it for every
+  # release, so nothing is published before it exists.
   attest:
     needs: [sign-macos, sign-windows, sign-linux]
     runs-on: ubuntu-latest
@@ -384,10 +391,10 @@ jobs:
           subject-checksums: installers.txt
 
   # ── Publish downloads ───────────────────────────────────────────────
-  # Uploads every installer to R2 and then latest.json, so the website and the
-  # in-app update checker never point at a file that isn't there yet.
+  # Uploads every installer to R2 and then latest.json. Running it again for a
+  # published version changes nothing: see scripts/publish-downloads.sh.
   publish-downloads:
-    needs: [sign-macos, sign-windows, sign-linux]
+    needs: [sign-macos, sign-windows, sign-linux, attest]
     runs-on: ubuntu-latest
     env:
       CHECKSUMS: |
@@ -419,56 +426,17 @@ jobs:
           bash scripts/release-files.sh verify release
           bash scripts/release-files.sh sidecars release
 
-      - name: Upload to Cloudflare R2
+      - name: Set up Cloudflare R2
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          VERSION="${REF_NAME#v}"
-          bash scripts/setup-rclone.sh
-          for FILE in release/*; do
-            rclone copy "$FILE" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          done
+        run: bash scripts/setup-rclone.sh
 
-      - name: Publish latest.json
+      - name: Publish installers and latest.json
         env:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          VERSION="${REF_NAME#v}"
-          RELEASE_DATE=$(date -u +"%Y-%m-%d")
-
-          cat > latest.json <<JSON_EOF
-          {
-            "version": "$VERSION",
-            "releaseDate": "$RELEASE_DATE",
-            "downloads": {
-              "macOS-arm64":        "ZITEXT-${VERSION}-macOS-arm64.dmg",
-              "macOS-x64":          "ZITEXT-${VERSION}-macOS-x64.dmg",
-              "Windows-x64-msi":    "ZITEXT-${VERSION}-Windows-x64.msi",
-              "Windows-x64-exe":    "ZITEXT-${VERSION}-Windows-x64.exe",
-              "Linux-x64-AppImage": "ZITEXT-${VERSION}-Linux-x64.AppImage",
-              "Linux-amd64-deb":    "ZITEXT-${VERSION}-Linux-amd64.deb"
-            }
-          }
-          JSON_EOF
-
-          # Fail closed if this tag is not strictly newer than the currently
-          # published manifest. The workflow-level concurrency guard prevents
-          # two release jobs from racing this comparison.
-          rclone lsf "r2:$R2_BUCKET_NAME/" --files-only --include latest.json > r2-root-files.txt
-          if grep -Fxq 'latest.json' r2-root-files.txt; then
-            # A listed object must be readable. Network/auth/read failures are
-            # fatal and cannot silently bypass the monotonic version check.
-            rclone cat "r2:$R2_BUCKET_NAME/latest.json" > current-latest.json
-            node scripts/verify-release-version.mjs "$VERSION" current-latest.json
-          else
-            node scripts/verify-release-version.mjs "$VERSION"
-          fi
-
-          rclone copy latest.json "r2:$R2_BUCKET_NAME/" -v
-          echo "✅ Published latest.json for v$VERSION"
+        run: bash scripts/publish-downloads.sh "${REF_NAME#v}" release
 
   # ── Publish GitHub Release ────────────────────────────────────────────
   # Attaches the already-published installers (+ checksums) to a GitHub Release so
@@ -539,8 +507,10 @@ jobs:
           VERSION="${REF_NAME#v}"
           if gh release view "$REF_NAME" >/dev/null 2>&1; then
             # Re-run / already exists: refresh assets and notes idempotently.
+            # It can also be the draft that "gh release create" leaves behind when
+            # it is stopped during the upload, so publish it.
             gh release upload "$REF_NAME" release/* --clobber
-            gh release edit "$REF_NAME" --title "ZITEXT $VERSION" --notes-file notes.md --latest
+            gh release edit "$REF_NAME" --title "ZITEXT $VERSION" --notes-file notes.md --draft=false --latest
           else
             gh release create "$REF_NAME" --title "ZITEXT $VERSION" --notes-file notes.md --latest release/*
           fi

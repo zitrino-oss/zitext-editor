@@ -36,7 +36,7 @@ jobs:
       - name: Verify CI passed for the commit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')"
+        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')" "$GITHUB_REF_NAME"
 
   build:
     uses: ./.github/workflows/build-installers.yml
@@ -124,18 +124,22 @@ jobs:
           $env:WINDOWS_CERTIFICATE = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))
           $env:WINDOWS_CERTIFICATE_PASSWORD = $password
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          ./scripts/sign-windows.ps1 "installers/ZITEXT-$version-Windows-x64.msi" "installers/ZITEXT-$version-Windows-x64.exe"
+          $msi = "ZITEXT-$version-Windows-x64.msi"
+          $exe = "ZITEXT-$version-Windows-x64.exe"
+          New-Item -ItemType Directory signed | Out-Null
+          Move-Item "installers/$msi", "installers/$exe" signed
+          ./scripts/sign-windows.ps1 "signed/$msi" "signed/$exe"
 
       - name: Record checksums
         id: checksums
         shell: bash
-        run: bash scripts/release-files.sh output checksums installers/*
+        run: bash scripts/release-files.sh output checksums signed/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-windows
-          path: installers/*
+          path: signed/*
           if-no-files-found: error
           retention-days: 7
 
@@ -169,17 +173,21 @@ jobs:
             --quick-generate-key 'Release rehearsal' rsa3072 sign 1d
           GPG_PRIVATE_KEY="$(gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --armor --export-secret-keys)"
           export GPG_PASSPHRASE GPG_PRIVATE_KEY
-          bash scripts/sign-linux.sh "installers/ZITEXT-$VERSION-Linux-x64.AppImage" "installers/ZITEXT-$VERSION-Linux-amd64.deb"
+          APPIMAGE="ZITEXT-$VERSION-Linux-x64.AppImage"
+          DEB="ZITEXT-$VERSION-Linux-amd64.deb"
+          mkdir signed
+          mv "installers/$APPIMAGE" "installers/$DEB" signed/
+          bash scripts/sign-linux.sh "signed/$APPIMAGE" "signed/$DEB"
 
       - name: Record checksums
         id: checksums
-        run: bash scripts/release-files.sh output checksums installers/*
+        run: bash scripts/release-files.sh output checksums signed/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-linux
-          path: installers/*
+          path: signed/*
           if-no-files-found: error
           retention-days: 7
 

@@ -12,11 +12,16 @@
 #       Fills Tauri's tool cache. In GitHub Actions it also sets the variables
 #       that the build step needs:
 #         LDAI_RUNTIME_FILE                 use this runtime, don't download one
-#         TAURI_BUNDLER_TOOLS_GITHUB_MIRROR a dead address, so that anything
-#                                           that is missing here stops the build
-#                                           instead of being used unverified
+#         TAURI_BUNDLER_TOOLS_GITHUB_MIRROR a dead address for what Tauri itself
+#                                           downloads from github.com, so that a
+#                                           tool that is missing here stops the
+#                                           build instead of being used unverified
+#       The dead address doesn't apply to downloads that the tools make on their
+#       own, or to other hosts. For the runtime, verify-appimage covers that.
 #   linux-bundle-tools.sh verify-appimage <file>
-#       Fails if the AppImage does not start with the runtime pinned here.
+#       Fails if the AppImage does not start with the runtime pinned here. The
+#       runtime may differ only where appimagetool writes the digest of the
+#       contents.
 #   linux-bundle-tools.sh check-cli
 #       Fails if the installed Tauri CLI expects other tools than these.
 #       Needs node_modules; downloads nothing.
@@ -30,7 +35,9 @@
 #   2. Look at the release page of the changed file and see why it changed. A
 #      file that changes under an existing version tag deserves suspicion.
 #   3. Download it, compare its SHA-256 with the digest on the release page,
-#      and update this script through a normal pull request.
+#      and update this script through a normal pull request. For a new runtime,
+#      also update the position of its digest section:
+#        readelf -SW runtime-x86_64 | grep digest_md5
 #   4. Run the "Release rehearsal" workflow before tagging.
 #
 # linuxdeploy's AppImage plugin is left out on purpose. Tauri would fetch it
@@ -52,6 +59,9 @@ LINUXDEPLOY_SHA256="36a2d7e274d12e1050d0e9ecfe11d339ed54720b2bec464c286d53f8b07f
 
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
 RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+# The ELF section .digest_md5 of this runtime: first byte and length.
+RUNTIME_DIGEST_OFFSET=932096
+RUNTIME_DIGEST_SIZE=16
 
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
 RUNTIME="$CACHE/zitext-verified/runtime-x86_64"
@@ -99,15 +109,18 @@ install_tools() {
 # appimagetool falls back to a download if it ever stops reading
 # LDAI_RUNTIME_FILE, and nothing else in the build would show that.
 verify_appimage() {
-  local appimage="$1" actual size differing
+  local appimage="$1" actual size changed
   [ -f "$appimage" ] || fail "AppImage not found: $appimage"
   actual="$(sha256sum "$RUNTIME" | cut -d ' ' -f 1)"
   [ "$actual" = "$RUNTIME_SHA256" ] || fail "The runtime in $RUNTIME was changed during the build."
   size="$(stat -c %s "$RUNTIME")"
-  # appimagetool writes a 16-byte digest of the contents into the runtime.
-  differing="$({ cmp -l -n "$size" "$RUNTIME" "$appimage" || true; } | wc -l)"
-  if [ "$(stat -c %s "$appimage")" -le "$size" ] || [ "$differing" -gt 16 ]; then
-    fail "$appimage was not built with the runtime pinned in scripts/linux-bundle-tools.sh ($differing bytes differ)."
+  # appimagetool writes a digest of the contents into its section of the runtime.
+  # Count what differs anywhere else. cmp numbers the bytes from 1.
+  changed="$({ cmp -l -n "$size" "$RUNTIME" "$appimage" || true; } \
+    | awk -v start="$RUNTIME_DIGEST_OFFSET" -v end="$((RUNTIME_DIGEST_OFFSET + RUNTIME_DIGEST_SIZE))" \
+      '$1 <= start || $1 > end { count++ } END { print count + 0 }')"
+  if [ "$(stat -c %s "$appimage")" -le "$size" ] || [ "$changed" -ne 0 ]; then
+    fail "$appimage was not built with the runtime pinned in scripts/linux-bundle-tools.sh ($changed bytes differ outside its digest section)."
   fi
   echo "$appimage starts with the pinned runtime."
 }

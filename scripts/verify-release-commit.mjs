@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Checks that CI passed for the exact commit being released.
 //
-// Usage: verify-release-commit.mjs <commit sha>
+// Usage: verify-release-commit.mjs <commit sha> [<tag or branch>]
+// Only runs on main count, and runs on the given tag or branch.
 // Reads GITHUB_REPOSITORY, and GITHUB_TOKEN (actions: read) if it is set.
 //
 // It looks at the runs of ci.yml itself instead of at check runs by name,
@@ -65,27 +66,36 @@ async function request(path) {
     return response.json();
 }
 
-async function loadRuns(sha) {
+/**
+ * The runs whose result counts, newest first. head_branch is "main" for pushes
+ * to main and scheduled runs. For a manual run it is the branch or tag that the
+ * run was started on.
+ */
+export function selectRuns(runs, sha, refName) {
+    return runs
+        .filter((run) => run.head_sha === sha && TRUSTED_EVENTS.has(run.event)
+            && (run.head_branch === 'main' || (Boolean(refName) && run.head_branch === refName)))
+        .sort((left, right) => right.run_number - left.run_number);
+}
+
+async function loadRuns(sha, refName) {
     const { workflow_runs: runs } = await request(
         `actions/workflows/${CI_WORKFLOW}/runs?head_sha=${sha}&per_page=100`,
     );
-    const trusted = runs
-        .filter((run) => run.head_sha === sha && TRUSTED_EVENTS.has(run.event))
-        .sort((left, right) => right.run_number - left.run_number);
-    return Promise.all(trusted.map(async (run) => {
+    return Promise.all(selectRuns(runs, sha, refName).map(async (run) => {
         const { jobs } = await request(`actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
         return { status: run.status, url: run.html_url, jobs };
     }));
 }
 
-async function verifyReleaseCommit(sha) {
+async function verifyReleaseCommit(sha, refName) {
     if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid commit: ${sha}`);
     const started = Date.now();
     let lastAnswer = started;
     for (;;) {
         let result;
         try {
-            result = evaluateRuns(await loadRuns(sha));
+            result = evaluateRuns(await loadRuns(sha, refName));
         } catch (error) {
             // One failed request should not end the release, so try again for a while.
             result = { state: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
@@ -115,7 +125,7 @@ async function verifyReleaseCommit(sha) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
     try {
-        const url = await verifyReleaseCommit(process.argv[2] ?? '');
+        const url = await verifyReleaseCommit(process.argv[2] ?? '', process.argv[3]);
         console.log(`CI passed for ${process.argv[2]}: ${url}`);
     } catch (error) {
         console.error(`::error::${error instanceof Error ? error.message : error}`);

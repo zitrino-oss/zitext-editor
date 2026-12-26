@@ -11,13 +11,14 @@ The release workflow (`release.yml`) automatically builds ZITEXT Editor for macO
 
 ✅ **Code signing:**
 - macOS: Full code signing and notarization (required — build fails without secrets)
-- Windows: Code signing via Authenticode (required for removing SmartScreen warnings; configure secrets below)
+- Windows: Authenticode signature (required). The certificate is self-signed, so Windows still shows a SmartScreen or "Unknown publisher" warning
 - Linux: Detached GPG signatures (required)
 
 ✅ **Build provenance:**
 - A signed statement on GitHub that this workflow produced the installers
-- Users can check a download, wherever it came from, with the [GitHub CLI](https://cli.github.com/):
-  `gh attestation verify ZITEXT-x.y.z-platform.dmg --repo zitrino-oss/zitext-editor --signer-workflow zitrino-oss/zitext-editor/.github/workflows/release.yml`
+- Nothing is published before the statement exists
+- Users can check a download, wherever it came from, with the [GitHub CLI](https://cli.github.com/) (2.68 or newer):
+  `gh attestation verify ZITEXT-x.y.z-platform.dmg --repo zitrino-oss/zitext-editor --signer-workflow zitrino-oss/zitext-editor/.github/workflows/release.yml --source-ref refs/tags/vx.y.z`
 
 ✅ **SHA256 checksums:**
 - A `.sha256` sidecar is generated alongside every installer
@@ -36,7 +37,8 @@ match `package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, and
 `tauri.conf.json`, and `CHANGELOG.md` needs a section for the version.
 
 The tagged commit must be on `main`, and CI must have passed for exactly that
-commit. If CI is still running, the release waits for it.
+commit, in a run on `main` or on the tag. If CI is still running, the release
+waits for it.
 
 1. If the release workflow, its scripts, or the Tauri version changed since the
    last release, run **Actions → Release rehearsal** on `main` first. It builds
@@ -95,12 +97,15 @@ lockfiles, and the Dependabot cooldown are there for that.
 | `sign-windows.ps1`, `sign-linux.sh` | Sign the installers |
 | `release-files.sh` | Passes files from job to job, writes the `.sha256` files |
 | `setup-rclone.sh` | Installs rclone, with a verified checksum, and configures R2 |
+| `publish-downloads.sh` | Uploads the release to R2, then updates `latest.json` |
 
 ### Pinned AppImage tools
 
 Tauri downloads the tools for the AppImage without verifying them, so
-`linux-bundle-tools.sh` provides checked copies and blocks other downloads. CI
-fails when a new Tauri version expects different tools. The script explains how
+`linux-bundle-tools.sh` provides checked copies and stops Tauri from downloading
+others from GitHub. Downloads that the tools start themselves are not blocked, so
+the build also checks that the AppImage starts with the pinned runtime. CI fails
+when a new Tauri version no longer expects these tools. The script explains how
 to review and update them.
 
 ## Required GitHub Secrets
@@ -153,7 +158,7 @@ r2://your-bucket/v1.1.0/
 
 `latest.json` in the root of the bucket names the current version. The website
 and the in-app update check read it. It is replaced last, after every installer
-has been uploaded.
+has been uploaded. From then on, the files of that version are not replaced.
 
 ## Build Time
 
@@ -175,6 +180,12 @@ If a later job reports an incomplete set of files or a checksum that doesn't
 match after a re-run, choose **Re-run all jobs**, as long as `latest.json` still
 names the previous version.
 
+Once `latest.json` names the version, publishing it again succeeds only with the
+same files, and then uploads nothing. That is enough to finish a release that
+stopped before the GitHub Release was created. Don't re-run a build or signing
+job of a published version: it produces different files, and publishing refuses
+them.
+
 ### macOS Notarization Fails
 - Verify all Apple secrets are correct
 - Check Apple Developer account is active and paid
@@ -190,7 +201,8 @@ names the previous version.
   expected
 
 ### Build Provenance Fails
-- The release is complete without it. Re-run the `attest` job
+- Nothing has been published yet. Choose **Re-run failed jobs** when the
+  [attestation service](https://www.githubstatus.com/) is available again
 
 ### R2 Upload Fails
 - Verify R2 credentials are correct

@@ -9,6 +9,7 @@
 #       Sets the step output <name> to one "<sha256>  <file name>" line per file.
 #   release-files.sh verify <folder>
 #       Checks that the folder holds exactly the files listed in $CHECKSUMS.
+#       Hidden files count too.
 #   release-files.sh check-list <version>
 #       Checks that $CHECKSUMS lists exactly the files of a complete release,
 #       and prints the lines of the installers.
@@ -67,7 +68,10 @@ set_output() {
 verify_folder() {
   local folder="$1" expected actual entry
   expected="$(listed)"
-  actual="$(for entry in "$folder"/*; do sum_files "$entry"; done | LC_ALL=C sort -k 2)"
+  actual="$(
+    shopt -s dotglob nullglob
+    for entry in "$folder"/*; do sum_files "$entry"; done | LC_ALL=C sort -k 2
+  )"
   if [ "$actual" != "$expected" ]; then
     printf 'Expected:\n%s\nFound:\n%s\n' "$expected" "$actual" >&2
     fail "The downloaded files are not the ones the previous job produced."

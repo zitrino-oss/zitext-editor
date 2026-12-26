@@ -98,11 +98,30 @@ if [ "$(ls -A "$STAGING")" != "$PRODUCT_NAME.app" ] || [ ! -d "$APP" ] || [ -L "
   fail "The archive must contain exactly one folder, \"$PRODUCT_NAME.app\"."
 fi
 
+# Before anything in the app is read: a link could lead to a file of this machine.
+UNEXPECTED="$(find "$APP" ! -type f ! -type d)"
+[ -z "$UNEXPECTED" ] || fail "Only files and folders are expected in the app, found: $UNEXPECTED"
+
 plist() {
   plutil -extract "$1" raw -o - "$APP/Contents/Info.plist"
 }
 
-EXECUTABLE="$APP/Contents/MacOS/$(plist CFBundleExecutable)"
+# Prints a value from Info.plist that is used as a file name. With a "/" in it,
+# it could name a file outside the app.
+plist_file_name() {
+  local value
+  value="$(plist "$1")" || fail "Info.plist has no $1"
+  case "$value" in
+    '' | */*) fail "$1 in Info.plist is not a file name: \"$value\"" ;;
+  esac
+  printf '%s\n' "$value"
+}
+
+EXECUTABLE_NAME="$(plist_file_name CFBundleExecutable)"
+ICON_NAME="$(plist_file_name CFBundleIconFile)"
+EXECUTABLE="$APP/Contents/MacOS/$EXECUTABLE_NAME"
+ICON="$APP/Contents/Resources/$ICON_NAME"
+[ -f "$ICON" ] || fail "App icon not found: $ICON"
 [ -x "$EXECUTABLE" ] || fail "Main executable is missing or not executable: $EXECUTABLE"
 [ "$(plist CFBundleIdentifier)" = "$IDENTIFIER" ] || fail "Unexpected bundle identifier: $(plist CFBundleIdentifier)"
 [ "$(plist CFBundleShortVersionString)" = "$VERSION" ] || fail "App version is $(plist CFBundleShortVersionString), expected $VERSION"
@@ -110,8 +129,6 @@ EXECUTABLE="$APP/Contents/MacOS/$(plist CFBundleExecutable)"
 
 # Nested code has to be signed before the app that contains it. There is none
 # today, so stop instead of producing something that notarization would reject.
-SYMLINKS="$(find "$APP" -type l)"
-[ -z "$SYMLINKS" ] || fail "Unexpected symbolic links in the app: $SYMLINKS"
 while IFS= read -r -d '' path; do
   if [ "$path" != "$EXECUTABLE" ] && file -b "$path" | grep -F 'Mach-O' >/dev/null; then
     fail "Unexpected nested code in the app: $path. Teach scripts/package-macos.sh to sign it first."
@@ -132,9 +149,6 @@ xattr -crs "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 # --- Create the disk image --------------------------------------------------
-
-ICON="$APP/Contents/Resources/$(plist CFBundleIconFile)"
-[ -f "$ICON" ] || fail "App icon not found: $ICON"
 
 WRITABLE_DMG="$WORK/writable.dmg"
 hdiutil create -srcfolder "$STAGING" -volname "$PRODUCT_NAME" -fs HFS+ \
