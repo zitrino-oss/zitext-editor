@@ -15,7 +15,7 @@ A strict Content Security Policy is enforced in production builds via the Tauri 
 default-src 'self';
 script-src 'self' 'wasm-unsafe-eval';
 style-src 'self' 'unsafe-inline';
-img-src 'self' data: blob: asset: https://asset.localhost;
+img-src 'self' data: blob:;
 font-src 'self' data:;
 worker-src 'self' blob:;
 connect-src 'self' ipc: https://ipc.localhost https://zitext.com;
@@ -54,14 +54,15 @@ frame-ancestors 'none'
 
 **Why needed:** Monaco Editor creates inline `<style>` tags for theme colors, syntax highlighting, and editor decorations.
 
-#### `img-src 'self' data: blob: asset: https://asset.localhost`
+#### `img-src 'self' data: blob:`
 **Purpose:**
 - `'self'` - Images from application
 - `data:` - Data URI images (base64 encoded)
 - `blob:` - Blob URLs (dynamically generated images)
-- `asset:` / `https://asset.localhost` - Tauri asset protocol
 
-**Use cases:** Icons, user-provided images in files, generated graphics.
+**Use cases:** Icons and images embedded in a document as data URIs.
+
+**Protection:** The Markdown preview can't load images from the internet, so opening a document doesn't tell anyone that it was read.
 
 #### `font-src 'self' data:`
 **Purpose:** Load fonts from application bundle or data URIs.
@@ -130,7 +131,13 @@ All file operations canonicalize paths (resolving symlinks and `..` segments) be
 
 ### File Authority Model
 
-The renderer is treated as untrusted. Every command that touches a user-supplied filesystem path (`read_file_content`, `write_file_content`, `rename_file`, `read_directory`, `get_file_metadata`, `get_files_metadata`, `search_in_files`) checks an in-memory path-grant registry before doing any I/O.
+The renderer is treated as untrusted. Every command that reads, writes or lists a path the renderer names checks an in-memory path-grant registry (`authorize_path`) first:
+
+- Files: `read_file_content`, `write_file_content`, `rename_file`, `get_file_metadata`, `get_files_metadata`
+- Folders: `read_directory`, `search_in_files`, `find_files_by_name`, `count_project_files`, `set_opened_folder`
+- Large file viewer: `large_file_open` (the file) and `large_file_export` (the destination). The other `large_file_*` commands only accept the ID of a file that is already open.
+
+A path without a grant always gets the same answer, so a command can't be used to find out which files exist.
 
 **Grants are issued at these entry points (each tied to a current user action, or to a path the user opened in a prior session):**
 
@@ -152,7 +159,9 @@ The renderer is treated as untrusted. Every command that touches a user-supplied
 
 **Dialog access is funneled.** The Rust commands that show file/folder/save dialogs (`show_open_file_dialog`, `show_save_file_dialog`, `show_open_folder_dialog`) are *not* `#[tauri::command]` — they cannot be invoked from the renderer. The only renderer-callable dialog entry is `request_menu_action`, which accepts an allowlist of `"open"`, `"open_folder"`, `"save_as"` and routes through the same Rust dialog flow that native menu clicks use. Dialog results are emitted as events (`open-from-dialog`, `folder-from-dialog`, `save-from-dialog`, plus the canonical `open-file` / `open-folder` for the menu path) — the renderer never directly receives a path from an invoke return.
 
-**Session restore is gated by a native prompt.** On launch, if the last session contained file-backed tabs, a native modal asks "Restore N files from your last session?". On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
+**Remembered paths are checked again.** A file or folder from the last session or the recent list that now leads somewhere else through a link gets no grant. It has to be opened again with File → Open.
+
+**Session restore is gated by a native prompt.** On launch, if the last session contained file-backed tabs, a native modal names the files (up to eight, then how many more) and asks whether to restore them. On *Restore*, the backend grants every path and the renderer's `getLastSession` returns the full list (with cursor/scroll metadata). On *Skip*, the backend filters file-backed entries out of the returned list; only untitled-tab restoration proceeds.
 
 **Clipboard trade-off.** Clipboard read/write permission is exposed to the main
 window because Monaco's webview paste path is unreliable on some Windows
@@ -167,8 +176,20 @@ capabilities.
 mtime/size/SHA-256 snapshot. The backend serializes writes, verifies that exact
 snapshot immediately before saving, writes through a same-directory temporary
 file, flushes it, atomically publishes it, and refuses to overwrite an external
-change. Windows-1252 documents retain their original encoding unless the user
-chooses a different format.
+change. The folder is opened once and every step uses that handle, so swapping
+the folder for a link during a save can't redirect it. The new file keeps the
+owner, group, permissions and access list of the old one. Where that isn't
+possible, the document is overwritten in place instead, which a crash or power
+loss can interrupt halfway. UTF-16 and Windows-1252 documents retain their
+original encoding unless the user chooses a different format.
+
+**Links in documents ask first.** Clicking a link in the Markdown preview shows
+a native prompt with the destination, with Cancel as the first button and one
+prompt at a time. Only web and email links can be opened. Web links that contain
+a user name or password are refused. Email links are shown in full, and refused
+if they are longer than 1,000 bytes, contain a fragment, whitespace, quotes,
+backslashes or backticks, or use fields other than the usual ones (to, cc, bcc,
+subject, body).
 
 **Session data is redacted from the renderer-facing settings read.** `read_settings` (renderer-callable) returns settings with `last_session` stripped, so a compromised renderer cannot read previous-session file paths or preserved unsaved-buffer content before the user consents. `get_last_session` is the only command that returns session data, and it blocks until the restore-prompt decision. The renderer *can* re-grant a path that is already in the persisted `recent_files` list (via `grant_recent_path`, used by the in-app Recent Files list and Welcome screen), but it cannot grant an arbitrary path.
 
@@ -188,7 +209,9 @@ chooses a different format.
 
 ### File Size Limits
 
-**Maximum file size:** 10 MB per file
+**Maximum file size in the editor:** 10 MB per file, for opening and saving
+
+Larger files open in the read-only large file viewer. It reads them a piece at a time and never loads a whole file into memory.
 
 **Purpose:**
 - Prevent memory exhaustion attacks
@@ -207,15 +230,17 @@ chooses a different format.
 
 ### Encoding Detection
 
-**Supported encodings:** UTF-8, Windows-1252 (fallback)
+**Supported encodings:** UTF-8, UTF-16 LE and BE (when the file starts with a byte order mark), Windows-1252 (fallback)
 
-**Security benefit:** Prevents encoding-based injection attacks where malicious content is disguised using unexpected character encodings.
+Files that look binary or contain invalid UTF-16 are refused, because saving them again could lose data.
 
 ### Operation Timeouts
 
-**Dialog timeout:** 5 minutes
+- Find in Files: 30 seconds
+- Reading file details: 10 seconds
+- Markdown preview: 3 seconds, in a worker, with limits on the size and nesting of the document
 
-**Purpose:** Prevent hanging operations that could lead to denial-of-service or UI freezing.
+**Purpose:** Keep a slow disk or a hostile document from hanging the application.
 
 ---
 
@@ -228,7 +253,7 @@ The codebase avoids:
 - ❌ `eval()` - No dynamic code evaluation
 - ❌ Inline event handlers in HTML - All handlers via React
 
-`dangerouslySetInnerHTML` is used in one place — `src/components/MarkdownPreview.tsx` — to render Markdown. The output of `marked.parse()` is passed through DOMPurify with a strict allowlist:
+`dangerouslySetInnerHTML` is used in one place — `src/components/MarkdownPreview.tsx` — to render Markdown. The output of `marked` (which runs in a worker) is passed through DOMPurify with a strict allowlist:
 
 - No `<style>`, `<svg>`, `<math>` elements
 - No inline `style=` attributes
@@ -368,6 +393,27 @@ npm update
 - `@tauri-apps/*` - Desktop framework security
 - `react` - UI framework security
 - `@monaco-editor/react` - Editor security
+
+---
+
+## Verifying Downloads
+
+Every installer on the [releases page](https://github.com/zitrino-oss/zitext-editor/releases) has a `.sha256` file next to it. It shows that a download is complete, but not where it came from:
+
+```bash
+sha256sum --check ZITEXT-<version>-Linux-x64.AppImage.sha256      # Linux
+shasum -a 256 --check ZITEXT-<version>-macOS-arm64.dmg.sha256     # macOS
+```
+
+Releases after 2.2.3 also have a build provenance attestation. It proves that this repository's release workflow produced the file, wherever it was downloaded. Check it with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify ZITEXT-<version>-Linux-x64.AppImage \
+  --repo zitrino-oss/zitext-editor \
+  --signer-workflow zitrino-oss/zitext-editor/.github/workflows/release.yml
+```
+
+In addition, the macOS disk images are signed with a Developer ID and notarized by Apple, and the Linux packages have detached GPG signatures (`.asc`). The Windows installers are signed with a self-signed certificate, which Windows doesn't recognize as a known publisher.
 
 ---
 
