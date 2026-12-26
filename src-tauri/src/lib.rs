@@ -1292,6 +1292,8 @@ fn read_bounded(file: fs::File) -> Result<Vec<u8>, String> {
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const ENCODING_UTF8: &str = "UTF-8";
 const ENCODING_UTF8_BOM: &str = "UTF-8 with BOM";
+const UTF16_LE: &str = "UTF-16 LE";
+const UTF16_BE: &str = "UTF-16 BE";
 const ENCODING_WINDOWS_1252: &str = "Windows-1252";
 
 /// True when the user can't write the file in place: no write permission
@@ -1325,17 +1327,32 @@ fn is_write_protected(path: &std::path::Path, metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// Decodes a document and names its encoding so saving can reproduce it.
-///
-/// - UTF-8, with or without a byte-order mark. The BOM is remembered (as
-///   "UTF-8 with BOM") instead of being silently dropped on save.
-/// - Anything else that is not valid UTF-8 is Windows-1252, decoded byte for
-///   byte (no BOM sniffing), which round-trips every byte on save.
-/// - UTF-16 is refused with a clear message. encoding_rs sniffs a UTF-16 BOM
-///   even when asked for UTF-8, which used to convert such files to UTF-8
-///   silently on the next save.
-fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), String> {
-    reject_utf16(bytes)?;
+#[derive(Debug, PartialEq)]
+enum DecodeError {
+    Binary,
+    InvalidUtf16,
+}
+
+/// Decode before checking for NUL characters in UTF-16. A zero byte alone
+/// is common in UTF-16, but a zero code unit still suggests binary data.
+fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), DecodeError> {
+    let utf16 = match bytes {
+        [0xFF, 0xFE, ..] => Some((encoding_rs::UTF_16LE, UTF16_LE)),
+        [0xFE, 0xFF, ..] => Some((encoding_rs::UTF_16BE, UTF16_BE)),
+        _ => None,
+    };
+    if let Some((decoder, encoding)) = utf16 {
+        let text = decoder
+            .decode_without_bom_handling_and_without_replacement(&bytes[2..])
+            .ok_or(DecodeError::InvalidUtf16)?;
+        if text.chars().take(4096).any(|c| c == '\0') {
+            return Err(DecodeError::Binary);
+        }
+        return Ok((text.into_owned(), encoding));
+    }
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Err(DecodeError::Binary);
+    }
     let has_bom = bytes.starts_with(&UTF8_BOM);
     let body = if has_bom {
         &bytes[UTF8_BOM.len()..]
@@ -1358,16 +1375,21 @@ fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), String> {
     }
 }
 
-fn reject_utf16(bytes: &[u8]) -> Result<(), String> {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return Err("This file is UTF-16 encoded, which ZITEXT can't edit yet. Convert it to UTF-8 to open it.".to_string());
-    }
-    Ok(())
-}
-
 /// Encodes a document in its encoding (see `decode_text`).
 fn encode_text(content: &str, encoding: &str) -> Result<(Vec<u8>, &'static str), String> {
-    if encoding.eq_ignore_ascii_case(ENCODING_WINDOWS_1252) {
+    let little = encoding.eq_ignore_ascii_case(UTF16_LE);
+    if little || encoding.eq_ignore_ascii_case(UTF16_BE) {
+        let mut bytes = Vec::with_capacity(2 + content.len() * 2);
+        for unit in std::iter::once(0xFEFF).chain(content.encode_utf16()) {
+            let pair = if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        Ok((bytes, if little { UTF16_LE } else { UTF16_BE }))
+    } else if encoding.eq_ignore_ascii_case(ENCODING_WINDOWS_1252) {
         let (encoded, _, had_errors) = encoding_rs::WINDOWS_1252.encode(content);
         if had_errors {
             return Err(
@@ -1398,16 +1420,10 @@ fn read_file_content_sync(validated_path: PathBuf) -> Result<FileReadResult, Str
 
     dlog!("File read successfully, {} bytes", bytes.len());
 
-    // UTF-16 first: its ASCII text is full of NUL bytes, so the binary check
-    // below would otherwise give a misleading message.
-    reject_utf16(&bytes)?;
-    // Binary detection: check the first 8 KB for null bytes.
-    let check_len = bytes.len().min(8192);
-    if bytes[..check_len].contains(&0u8) {
-        return Err("This file appears to be binary. ZITEXT is a text editor and cannot display binary content.".to_string());
-    }
-
-    let (content, encoding) = decode_text(&bytes)?;
+    let (content, encoding) = decode_text(&bytes).map_err(|error| match error {
+        DecodeError::Binary => "This file appears to be binary. ZITEXT is a text editor and cannot display binary content.",
+        DecodeError::InvalidUtf16 => "This file contains invalid UTF-16. Opening it could lose data.",
+    })?;
     Ok(FileReadResult {
         path: clean_path(validated_path.clone()),
         content,
@@ -3796,10 +3812,10 @@ struct FileSearchMatch {
     match_end: u32,
 }
 
-// Extensions that are essentially never valid UTF-8 text, skipped up front
+// Extensions that are essentially never text, skipped up front
 // purely to avoid opening/reading them. This is a performance shortcut, not
-// the correctness check — `search_file` already caps file size and validates
-// UTF-8 before searching, so a plain-text file with an unusual or missing
+// the correctness check — `search_file` already caps file size and decodes
+// text before searching, so a plain-text file with an unusual or missing
 // extension (a README with no extension, "Dockerfile.dev", a file named just
 // "90") is still searched instead of being silently skipped for not matching
 // a curated allow-list of "known" text extensions.
@@ -3852,18 +3868,10 @@ fn search_file(
     let Ok(bytes) = read_bounded(file) else {
         return;
     };
-    // Same decoding as opening the file: UTF-8 (with or without BOM) or
-    // Windows-1252. Binary and UTF-16 files are skipped and counted.
-    let check_len = bytes.len().min(8192);
-    if bytes[..check_len].contains(&0u8)
-        && !bytes.starts_with(&[0xFF, 0xFE])
-        && !bytes.starts_with(&[0xFE, 0xFF])
-    {
-        return;
-    }
     let content = match decode_text(&bytes) {
         Ok((content, _)) => content,
-        Err(_) => {
+        Err(DecodeError::Binary) => return,
+        Err(DecodeError::InvalidUtf16) => {
             budget.skipped_encoding += 1;
             return;
         }
@@ -5756,15 +5764,41 @@ mod tests {
     }
 
     #[test]
-    fn utf16_files_are_refused_with_a_clear_message() {
-        let directory = tempfile::tempdir().expect("temp directory");
+    fn utf16_round_trips_both_byte_orders() {
+        let directory = tempfile::tempdir().unwrap();
         let path = fs::canonicalize(directory.path())
             .unwrap()
             .join("utf16.txt");
-        fs::write(&path, b"\xFF\xFEh\0i\0").expect("write fixture");
-        grant_file(&path);
-        let error = read_file_content_sync(path).expect_err("UTF-16 is not editable");
-        assert!(error.contains("UTF-16"), "{error}");
+        for (encoding, bytes) in [
+            (UTF16_LE, b"\xff\xfeA\0\x3d\xd8\0\xde\r\0\n\0"),
+            (UTF16_BE, b"\xfe\xff\0A\xd8\x3d\xde\0\0\r\0\n"),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            grant_file(&path);
+            let read = read_file_content_sync(path.clone()).unwrap();
+            assert_eq!(read.encoding, encoding);
+            assert_eq!(read.content, "A\u{1f600}\r\n");
+            reopen_and_save(&path, false).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn utf16_preserves_empty_files_and_leading_content_bom() {
+        for encoding in [UTF16_LE, UTF16_BE] {
+            for text in ["", "\u{feff}\u{4e2d}"] {
+                let (bytes, _) = encode_text(text, encoding).unwrap();
+                assert_eq!(decode_text(&bytes).unwrap(), (text.to_owned(), encoding));
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_rejects_truncated_units_unpaired_surrogates_and_binary_data() {
+        for bytes in [&b"\xff\xfeA"[..], b"\xfe\xff\xd8\0", b"\xff\xfe\0\xdc"] {
+            assert_eq!(decode_text(bytes), Err(DecodeError::InvalidUtf16));
+        }
+        assert_eq!(decode_text(b"\xff\xfe\0\0"), Err(DecodeError::Binary));
     }
 
     #[test]
@@ -6686,12 +6720,14 @@ mod tests {
             &[
                 ("latin.txt", b"caf\xE9 menu"),
                 ("utf16.txt", b"\xFF\xFEm\0e\0n\0u\0"),
+                ("invalid.txt", b"\xff\xfeA"),
                 ("huge.txt", &large),
             ],
             "menu",
             false,
         );
         assert!(results.iter().any(|m| m.file_path.ends_with("latin.txt")));
+        assert!(results.iter().any(|m| m.file_path.ends_with("utf16.txt")));
         assert_eq!(budget.skipped_encoding, 1);
         assert_eq!(budget.skipped_large, 1);
 

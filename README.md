@@ -37,6 +37,7 @@ React, TypeScript, and the Monaco Editor. Simple, fast, and feature-rich.
 - Font family, font size, and zoom controls
 
 ### Status bar
+- Automatically opens and searches UTF-16 files with a byte-order mark (LE or BE). Saving preserves the mark and byte order.
 - Line/column, language mode, encoding, and line-ending type (LF, CRLF, or Mixed)
 
 ## Prerequisites

@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { editor, IDisposable } from 'monaco-editor';
 import monaco from '../monaco-config';
 import { getModelForTab, modelUriForTab } from '../utils/editorModels';
+import { initialModelText } from '../utils/initialModelText';
 import { computeDiff, DEFAULT_DIFF_OPTIONS, mergeEdit, type DiffOptions, type DiffRegion, type DiffResult } from '../utils/textDiff';
 import { alignmentZones, anchorLine, changeAtOrAfter, changeSummary } from '../utils/compareLayout';
 import { HeavyTaskAborted, runHeavyTaskOffThread } from '../utils/heavyTasks';
@@ -67,12 +68,12 @@ function acquireModel(viewId: string, which: Side, side: ResolvedSide): { model:
     if (side.kind === 'tab') {
         const existing = getModelForTab(side.tabId);
         if (existing && !existing.isDisposed()) return { model: existing, owned: false };
-        const model = monaco.editor.createModel(side.content, side.language, monaco.Uri.parse(modelUriForTab(side.tabId)));
+        const model = monaco.editor.createModel(initialModelText(side.content), side.language, monaco.Uri.parse(modelUriForTab(side.tabId)));
         return { model, owned: false };
     }
     const uri = monaco.Uri.parse(`inmemory://compare/${viewId}/${which}`);
     monaco.editor.getModel(uri)?.dispose();
-    return { model: monaco.editor.createModel(side.text, side.language, uri), owned: true };
+    return { model: monaco.editor.createModel(initialModelText(side.text), side.language, uri), owned: true };
 }
 
 export function CompareView({

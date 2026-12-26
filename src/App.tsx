@@ -45,6 +45,7 @@ import {
 } from './utils/editorCommands';
 import monaco, { ZITEXT_THEME, defineEditorTheme } from './monaco-config';
 import { getModelForTab, modelUriForTab } from './utils/editorModels';
+import { initialModelText } from './utils/initialModelText';
 import { fileWatcher } from './utils/fileWatcher';
 import { markOpenListenersReady } from './utils/openRequests';
 import { canPreviewMarkdown, isJsoncPath, LANGUAGES, showsPreview } from './utils/languages';
@@ -623,7 +624,7 @@ function App() {
         const uri = modelUriForTab(tabId);
         let model = getModelForTab(tabId);
         if (!model) {
-            model = monaco.editor.createModel(tab.content, tab.language, monaco.Uri.parse(uri));
+            model = monaco.editor.createModel(initialModelText(tab.content), tab.language, monaco.Uri.parse(uri));
         }
 
         const visibleEditor = [leftEditorInstance, rightEditorInstance].find(

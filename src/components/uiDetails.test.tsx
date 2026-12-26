@@ -49,6 +49,16 @@ describe('status bar file size', () => {
         expect(host.querySelector('[title="File Size"]')?.textContent).toBe('9 B');
     });
 
+    it.each(['UTF-16 LE', 'UTF-16 BE'])('counts the BOM and surrogate pairs in %s', encoding => {
+        const host = render(statusBar('A\u{1f600}', encoding));
+        expect(host.querySelector('[title="File Size"]')?.textContent).toBe('8 B');
+    });
+
+    it('counts the BOM in an empty UTF-16 document', () => {
+        const host = render(statusBar('', 'UTF-16 LE'));
+        expect(host.querySelector('[title="File Size"]')?.textContent).toBe('2 B');
+    });
+
     it('follows the encoding: one byte per character in Windows-1252, plus the BOM', () => {
         vi.useFakeTimers();
         let host = render(statusBar('abcé', 'Windows-1252'));
