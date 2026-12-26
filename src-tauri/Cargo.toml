@@ -54,6 +54,19 @@ gtk = "0.19"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 
+# For access to files of earlier sessions in the App Sandbox (see bookmarks.rs).
+# The versions Tauri uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSString",
+    "NSURL",
+] }
+
 # std's by-handle file identity (volume serial / file index / link count) is
 # still gated behind the unstable `windows_by_handle` feature, so the file
 # identity checks below call the Win32 API directly instead.

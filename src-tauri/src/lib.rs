@@ -22,6 +22,11 @@ macro_rules! dlog {
 #[cfg(target_os = "macos")]
 mod macos_single_instance;
 
+// Keeps access to recent files, the session and the open folder in the build
+// for the Mac App Store, which runs in the App Sandbox.
+#[cfg(target_os = "macos")]
+mod bookmarks;
+
 // The large file and log viewer: indexes, reads, filters and exports files
 // too big for the editor, without loading them whole.
 mod large_file;
@@ -432,7 +437,8 @@ fn unmoved_place(stored: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Grants a file remembered from an earlier session. False when the path
-/// leads somewhere else now; the user can still open it with File → Open.
+/// leads somewhere else now, or macOS no longer lets a sandboxed app open it;
+/// the user can still open it with File → Open.
 fn grant_stored_file(path: &std::path::Path) -> bool {
     grant_stored(path, false)
 }
@@ -443,12 +449,15 @@ fn grant_stored_folder(path: &std::path::Path) -> bool {
 }
 
 fn grant_stored(path: &std::path::Path, recursive: bool) -> bool {
-    let place = unmoved_place(path);
-    let unmoved = place.is_some();
-    if let Some(place) = place {
-        grant_place(path, place, recursive);
+    let Some(place) = unmoved_place(path) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if !bookmarks::regain_access(path) {
+        return false;
     }
-    unmoved
+    grant_place(path, place, recursive);
+    true
 }
 
 /// Returns true if any active grant covers this path.
@@ -1988,7 +1997,22 @@ async fn write_settings_to_disk(
     settings: AppSettings,
 ) -> Result<(), String> {
     let config_path = get_config_path(app)?;
-    write_settings_files(&config_path, &settings)
+    write_settings_files(&config_path, &settings)?;
+    #[cfg(target_os = "macos")]
+    bookmarks::keep(&stored_paths(&settings), is_authorized);
+    Ok(())
+}
+
+/// Everything on disk that the settings remember for the next start.
+#[cfg(target_os = "macos")]
+fn stored_paths(settings: &AppSettings) -> Vec<&str> {
+    let session = settings.last_session.iter();
+    let files = session.filter(|entry| !entry.is_untitled);
+    (settings.recent_files.iter())
+        .chain(&settings.opened_folder)
+        .chain(files.map(|entry| &entry.path))
+        .map(String::as_str)
+        .collect()
 }
 
 /// Renderer-facing settings write. `last_session` is backend-owned (written only
@@ -3424,6 +3448,10 @@ fn rename_target(validated_old: &std::path::Path, new_path: &str) -> Result<Path
     Ok(folder.join(name))
 }
 
+#[cfg(target_os = "macos")]
+const RENAME_NEEDS_FOLDER: &str = "macOS lets ZITEXT rename a file only when its folder is open. \
+     Choose File → Open Folder for the folder the file is in, or use Save As.";
+
 #[tauri::command]
 async fn rename_file(
     app: tauri::AppHandle,
@@ -3440,6 +3468,12 @@ async fn rename_file(
     // Authorize the path that will actually be renamed to, not the string the
     // renderer sent (they differ if it reaches the folder another way).
     let needs_consent = authorize_path(&target.to_string_lossy()).is_err();
+    // The App Sandbox would refuse it after the user agreed: choosing a file
+    // gives access to its own name only.
+    #[cfg(target_os = "macos")]
+    if needs_consent && bookmarks::is_sandboxed() {
+        return Err(RENAME_NEEDS_FOLDER.to_string());
+    }
     if needs_consent {
         let old_name = validated_old
             .file_name()
@@ -5408,6 +5442,8 @@ pub fn run() {
             // (trusted), not from the renderer, keeping the grant model
             // fail-closed.
             if let Ok(cfg) = get_config_path(app.handle().clone()) {
+                #[cfg(target_os = "macos")]
+                bookmarks::load(cfg.with_file_name("bookmarks.json"));
                 if let Ok(content) = fs::read_to_string(&cfg) {
                     if let Ok(prev) = serde_json::from_str::<AppSettings>(&content) {
                         if let Some(folder) = prev.opened_folder.as_deref() {
@@ -5688,6 +5724,9 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod sandbox_tests;
 
 #[cfg(test)]
 mod tests {

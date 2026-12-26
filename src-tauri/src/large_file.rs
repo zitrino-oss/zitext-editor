@@ -1649,7 +1649,11 @@ fn export_selection(
     }
 }
 
-fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result<u64, String> {
+pub(crate) fn export_sync(
+    id: u64,
+    destination: &str,
+    selection: ExportSelection,
+) -> Result<u64, String> {
     let session = session(id)?;
     let destination = authorize_path(destination)?;
     let epoch = current_epoch(&session);
