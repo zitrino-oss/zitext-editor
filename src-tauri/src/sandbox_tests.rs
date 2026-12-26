@@ -21,6 +21,17 @@ const PLACE: &str = "ZITEXT_SANDBOX_TEST_FOLDER";
 const TOKENS: &str = "ZITEXT_SANDBOX_TEST_TOKENS";
 const NAME: &str = "sandbox_tests::commands_work_in_the_app_sandbox";
 const MANY: usize = 100;
+/// Files that exist before the app is started. The user chooses each of them.
+const OLD: [&str; 6] = [
+    "opened.txt",
+    "locked.txt",
+    "unlocked.txt",
+    "replaced.txt",
+    "moved.txt",
+    "old.log",
+];
+/// Files that the app makes, at names the user chose.
+const NEW: [&str; 3] = ["new.txt", "new.log", "failed.txt"];
 
 extern "C" {
     fn sandbox_extension_issue_file(
@@ -41,6 +52,11 @@ fn token_for(path: &Path) -> String {
         assert!(!token.is_null(), "no token for {path:?}");
         CStr::from_ptr(token).to_str().unwrap().to_string()
     }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn run(command: &mut Command) {
@@ -68,19 +84,13 @@ fn commands_work_in_the_app_sandbox() {
         fs::write(project.join(format!("{number}.txt")), "inside").unwrap();
     }
     let mut chosen = vec![project];
-    chosen.extend(["new.txt", "new.log", "failed.txt"].map(|name| place.join(name)));
-    for name in [
-        "opened.txt",
-        "locked.txt",
-        "replaced.txt",
-        "moved.txt",
-        "old.log",
-    ] {
+    chosen.extend(NEW.map(|name| place.join(name)));
+    for name in OLD {
         fs::write(place.join(name), "a longer text from before\n").unwrap();
         chosen.push(place.join(name));
     }
-    let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o440);
-    fs::set_permissions(place.join("locked.txt"), read_only).unwrap();
+    set_mode(&place.join("locked.txt"), 0o440);
+    set_mode(&place.join("unlocked.txt"), 0o440);
     fs::write(place.join("private.txt"), "never chosen").unwrap();
     let tokens: Vec<String> = chosen.iter().map(|path| token_for(path)).collect();
 
@@ -192,15 +202,7 @@ fn first_run(place: &Path) {
     }
     assert!(fs::read(place.join("private.txt")).is_err());
     grant_folder(&place.join("project"));
-    for name in [
-        "opened.txt",
-        "locked.txt",
-        "new.txt",
-        "new.log",
-        "old.log",
-        "replaced.txt",
-        "moved.txt",
-    ] {
+    for name in OLD.iter().chain(&NEW) {
         grant_file(&place.join(name));
     }
 
@@ -234,8 +236,9 @@ fn first_run(place: &Path) {
     rename_granted_file(&renamed, &inside, false).unwrap();
 
     // What the settings would remember.
-    let stored: Vec<PathBuf> = ["opened.txt", "new.txt", "replaced.txt", "moved.txt"]
+    let stored: Vec<PathBuf> = OLD
         .iter()
+        .chain(&["new.txt"])
         .map(|name| place.join(name))
         .chain([place.join("project"), place.join("private.txt")])
         .chain(many(place))
@@ -255,6 +258,8 @@ fn first_run(place: &Path) {
     let started = std::time::Instant::now();
     bookmarks::keep(&stored, is_authorized);
     println!("nothing new: {:?}", started.elapsed());
+    set_mode(&place.join("unlocked.txt"), 0o640);
+    bookmarks::keep(&stored, is_authorized);
 }
 
 fn second_run(place: &Path) {
@@ -276,6 +281,19 @@ fn second_run(place: &Path) {
     assert!(grant_stored_file(&opened), "asked for twice");
     assert_eq!(read(&opened).unwrap(), "saved");
     write(&opened, "saved again");
+
+    // Read-only files can still be read, but no longer be replaced.
+    let locked = place.join("locked.txt");
+    assert!(grant_stored_file(&locked), "locked.txt");
+    assert_eq!(read(&locked).unwrap(), "replaced");
+    let error = atomic_write_file(&locked, b"more", None).unwrap_err();
+    println!("saving a read-only file again: {error}");
+    assert_eq!(read(&locked).unwrap(), "replaced");
+
+    // One that became writable while the app was still open is not limited.
+    let unlocked = place.join("unlocked.txt");
+    assert!(grant_stored_file(&unlocked));
+    write(&unlocked, "still writable");
 
     let replaced = place.join("replaced.txt");
     assert!(grant_stored_file(&replaced));

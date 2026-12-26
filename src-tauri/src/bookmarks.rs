@@ -71,6 +71,9 @@ struct Bookmarks {
     /// Bookmarks that didn't lead to their path when they were used. The drive
     /// may only be missing for now, so they stay until there is a better one.
     unusable: HashSet<String>,
+    /// Files that could only be read when their bookmark was made. It gives no
+    /// more than that, so they get another one if they become writable.
+    read_only: HashSet<String>,
     changed: bool,
 }
 
@@ -87,6 +90,7 @@ impl Bookmarks {
             saved,
             open: HashMap::new(),
             unusable: HashSet::new(),
+            read_only: HashSet::new(),
             changed: false,
         }
     }
@@ -96,8 +100,10 @@ impl Bookmarks {
         self.saved.retain(|path, _| stored.contains(&path.as_str()));
         self.changed |= self.saved.len() != known;
         for &path in stored {
-            let missing = !self.saved.contains_key(path) || self.unusable.contains(path);
-            if missing && allowed(Path::new(path)) {
+            let wanted = !self.saved.contains_key(path)
+                || self.unusable.contains(path)
+                || self.read_only.contains(path) && !is_read_only(Path::new(path));
+            if wanted && allowed(Path::new(path)) {
                 self.renew(path);
             }
         }
@@ -113,9 +119,21 @@ impl Bookmarks {
     }
 
     fn renew(&mut self, path: &str) {
-        if let Some(bookmark) = create(Path::new(path)) {
+        let place = Path::new(path);
+        let whole = create(place, false);
+        // macOS opens the file for writing when it makes a bookmark, unless
+        // only reading is asked for.
+        let read_only = whole.is_none();
+        if read_only && self.read_only.contains(path) && !self.unusable.contains(path) {
+            return; // no better than the one it has
+        }
+        if let Some(bookmark) = whole.or_else(|| create(place, true)) {
             self.saved.insert(path.to_string(), to_hex(&bookmark));
             self.unusable.remove(path);
+            self.read_only.remove(path);
+            if read_only {
+                self.read_only.insert(path.to_string());
+            }
             self.changed = true;
         }
     }
@@ -150,11 +168,14 @@ impl Bookmarks {
     }
 }
 
-fn create(path: &Path) -> Option<Vec<u8>> {
-    let options = match is_sandboxed() {
-        true => NSURLBookmarkCreationOptions::WithSecurityScope,
-        false => NSURLBookmarkCreationOptions::empty(),
-    };
+fn create(path: &Path, read_only: bool) -> Option<Vec<u8>> {
+    let mut options = NSURLBookmarkCreationOptions::empty();
+    if is_sandboxed() {
+        options |= NSURLBookmarkCreationOptions::WithSecurityScope;
+        if read_only {
+            options |= NSURLBookmarkCreationOptions::SecurityScopeAllowOnlyReadAccess;
+        }
+    }
     autoreleasepool(|_| {
         let name = NSString::from_str(path.to_str()?);
         let url = NSURL::fileURLWithPath_isDirectory(&name, path.is_dir());
@@ -199,6 +220,10 @@ fn can_open(path: &Path) -> bool {
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .is_ok()
+}
+
+fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
 }
 
 fn to_hex(bytes: &[u8]) -> String {

@@ -644,7 +644,11 @@ fn replacing_is_refused(error: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     matches!(
         error.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+        ErrorKind::PermissionDenied
+            | ErrorKind::ResourceBusy
+            // Content that was prepared in the app's folder, for a document on
+            // another volume.
+            | ErrorKind::CrossesDevices
     ) || cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
@@ -2264,7 +2268,11 @@ mod tests {
 
     #[test]
     fn only_a_refusal_to_replace_leads_to_writing_in_place() {
-        for kind in [ErrorKind::PermissionDenied, ErrorKind::ResourceBusy] {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::ResourceBusy,
+            ErrorKind::CrossesDevices,
+        ] {
             assert!(replacing_is_refused(&kind.into()), "{kind:?}");
         }
         // The document is whole; writing over it on such a disk could end that.

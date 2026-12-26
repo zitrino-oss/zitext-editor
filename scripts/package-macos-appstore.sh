@@ -151,6 +151,9 @@ else
   cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
 fi
 
+# The store refuses files that only their owner can read. A profile is often
+# kept like that.
+chmod -R u+rwX,go+rX,go-w "$APP"
 # Extended attributes can make codesign fail, and the store refuses files that
 # are marked as downloaded, which the profile is.
 xattr -crs "$APP"

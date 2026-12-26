@@ -1691,7 +1691,9 @@ pub(crate) fn export_sync(
     temp.as_file().sync_all().map_err(write_error)?;
     // Only replacing the destination waits for saves (one write at a time,
     // as everywhere else). Writing the export, which can take minutes for a
-    // huge log, must not hold up Save and autosave.
+    // huge log, must not hold up Save and autosave. (It does where the finished
+    // file can't take the place of the old one and is copied over it: in the
+    // macOS sandbox, over an existing file on another volume.)
     let _write_guard = FILE_WRITE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .blocking_lock();
