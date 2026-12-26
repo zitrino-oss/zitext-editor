@@ -17,11 +17,30 @@ if [ "$(uname)" = "Darwin" ]; then
         echo "ZITEXT Editor not found at $APP_PATH" >&2
         exit 1
     fi
-    launch() {
-        # -n starts a short-lived secondary process when ZITEXT is already
-        # running; the single-instance plugin forwards these exact arguments.
-        open -n -a "ZITEXT Editor" --args "$@"
-    }
+    if [ -d "$APP_PATH/Contents/_MASReceipt" ]; then
+        # The Mac App Store version runs in the App Sandbox. It may open what
+        # it is given as a document, but not what its arguments only name, and
+        # it can't reach the lock files that --wait relies on.
+        if [ "$WAIT_MODE" -eq 1 ]; then
+            echo "zitext: --wait doesn't work with the Mac App Store version" >&2
+            exit 1
+        fi
+        launch() {
+            for argument in "$@"; do
+                shift
+                case "$argument" in
+                    /*) if [ -e "$argument" ]; then set -- "$@" "$argument"; fi ;;
+                esac
+            done
+            open -a "$APP_PATH" "$@"
+        }
+    else
+        launch() {
+            # -n starts a short-lived secondary process when ZITEXT is already
+            # running; the single-instance plugin forwards these exact arguments.
+            open -n -a "ZITEXT Editor" --args "$@"
+        }
+    fi
 else
     BIN=$(command -v zitext-editor 2>/dev/null || true)
     if [ -z "$BIN" ]; then

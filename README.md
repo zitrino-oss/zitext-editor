@@ -72,6 +72,18 @@ Bundles are written to:
 - **Windows**: `src-tauri/target/release/bundle/msi/` and `nsis/`
 - **Linux**: `src-tauri/target/release/bundle/appimage/` and `deb/`
 
+### Mac App Store build
+
+`scripts/package-macos-appstore.sh` builds the version for the Mac App Store: a
+universal app that runs in the App Sandbox and leaves updates to the store. The
+differences are in `src-tauri/tauri.appstore.conf.json`; see
+[SECURITY.md](SECURITY.md#mac-app-store-build) for what they mean. To try it
+without certificates:
+
+```bash
+scripts/package-macos-appstore.sh --test path/to/output-folder
+```
+
 ## Command-line wrapper
 
 The macOS/Linux wrapper is `scripts/zitext`. The app packages don't install it
@@ -87,7 +99,8 @@ zitext --wait path/to/file.txt
 returns nonzero if ZITEXT does not accept the request, stops heartbeating, or
 exceeds the wait timeout, making it safe for tools such as `git commit`.
 Folders are opened but are not waited on; nonexistent paths are currently
-ignored.
+ignored. The Mac App Store version can't be used with `--wait`, because the App
+Sandbox keeps it from the files this needs.
 
 ## Keyboard shortcuts
 
@@ -125,6 +138,8 @@ Visual Basic, and more.
 
 Settings are stored as JSON in the app config directory:
 - **macOS**: `~/Library/Application Support/com.zitrino.zitext/settings.json`
+  (Mac App Store version: the same path inside
+  `~/Library/Containers/com.zitrino.zitext/Data`)
 - **Windows**: `%APPDATA%/com.zitrino.zitext/settings.json`
 - **Linux**: `~/.config/com.zitrino.zitext/settings.json`
 

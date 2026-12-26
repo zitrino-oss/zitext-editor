@@ -83,7 +83,7 @@ frame-ancestors 'none'
 **Purpose:**
 - `'self'` - Allow fetch/XHR to same origin
 - `ipc:` / `https://ipc.localhost` - Tauri IPC protocol
-- `https://zitext.com` - the optional update-availability check (fetches the latest version number only)
+- `https://zitext.com` - the optional update-availability check (fetches the latest version number only). The Mac App Store build leaves this out, because the store updates the app.
 
 **Why needed:** Frontend-backend communication via Tauri's IPC system, plus the optional update check. Fonts are self-hosted (see `public/fonts.css`), so no external font/style hosts are needed.
 
@@ -217,8 +217,19 @@ in the address, the recipients or the subject.
 - **Accepted convenience (documented trade-off):** the previously-opened folder is recursively re-granted at startup without a fresh user gesture, so the file explorer can restore the last workspace. This widens the post-compromise reachable set to that one folder tree (the folder the user opened in the prior session). Gating it behind a per-launch confirmation is the stricter alternative if this trade-off is unacceptable for a deployment.
 
 **What this does NOT protect against:**
-- An attacker who can drive the OS file dialog (e.g. via Accessibility / Apple Events / UI Automation) after triggering `request_menu_action` can still cause the user to grant arbitrary paths. Defense here relies on the user being physically present at the picker. OS-level sandboxing (macOS App Sandbox + PowerBox; Windows AppContainer) is the only kernel-enforced answer and is tracked as a longer-term project.
+- An attacker who can drive the OS file dialog (e.g. via Accessibility / Apple Events / UI Automation) after triggering `request_menu_action` can still cause the user to grant arbitrary paths. Defense here relies on the user being physically present at the picker. OS-level sandboxing (macOS App Sandbox + PowerBox; Windows AppContainer) is the only kernel-enforced answer. The Mac App Store build has it (see below); for the other builds it is tracked as a longer-term project.
 - A persistent supply-chain compromise of a frontend dependency could continually call `request_menu_action` to harass the user with picker dialogs, but cannot bypass the picker itself.
+
+### Mac App Store Build
+
+The build for the Mac App Store runs in the macOS App Sandbox, so macOS itself limits it to its own container and to what the user chose. The file authority model above applies as well. What differs from the other builds:
+
+- **Entitlements** (`src-tauri/entitlements.appstore.plist`): the sandbox, reading and writing files the user chose, bookmarks for them, and outgoing connections. The app makes no connections of its own, but the system's web view doesn't load the window's page without that last one. `files.user-selected.executable` keeps macOS from marking every saved script as a download.
+- **Remembered paths need a bookmark.** After a restart, macOS refuses files the user chose earlier unless the app kept a security-scoped bookmark. The backend (`src-tauri/src/bookmarks.rs`) keeps one for each recent file, each file of the last session and the open folder, in the owner-only file `bookmarks.json` in the app config directory. It makes them only for paths that have a grant, removes them when the path is no longer remembered, and never shows them to the renderer. A bookmark also finds a file that was moved, but such a file gets no grant.
+- **One file means one name.** The Save panel gives access to the chosen name only, not to a temporary file beside it. A new document is therefore written under its own name at once (never over an existing file) and deleted if the save fails, and an existing one is overwritten in place with a copy of the old content in `backups`. A file that was opened by itself can't be renamed; its folder has to be open.
+- **No update check**, and the Content Security Policy doesn't allow connections to `zitext.com`.
+
+`cargo test --lib -- --ignored in_the_app_sandbox` runs the backend's commands in the real sandbox. It opens no window, but leaves an app container in `~/Library/Containers`.
 
 ### File Size Limits
 

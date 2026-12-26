@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
+import { APP_STORE } from '../utils/distribution';
 
 const CHECK_URL = 'https://zitext.com/api/latest';
 const SKIPPED_KEY_PREFIX = 'update_skipped_v';
@@ -97,7 +98,8 @@ export function parseManifest(text: string): UpdateInfo | null {
 
 /**
  * Checks zitext.com/api/latest once per session on mount.
- * Respects the `enabled` flag — when false, no network call is made.
+ * Respects the `enabled` flag — when false, no network call is made. Nor is
+ * one ever made by a build for an app store, whatever the setting says.
  * Returns the new version, if any, unless it was skipped for good or put off
  * for this session; `dismiss` puts it off for this session, `skip` for good.
  */
@@ -105,7 +107,7 @@ export function useUpdateChecker(enabled: boolean = true): { update: UpdateInfo 
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
 
     useEffect(() => {
-        if (!enabled) return;
+        if (!enabled || APP_STORE) return;
         forgetLegacyDismissals();
         const controller = new AbortController();
         // Small startup delay so the check doesn't compete with initial file loading
