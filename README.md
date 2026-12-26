@@ -12,7 +12,8 @@ React, TypeScript, and the Monaco Editor. Simple, fast, and feature-rich.
 - Recent files
 - **Large File and Log viewer** (**File → Open Large File or Log…**): opens files of any size read-only without loading them whole; follows a growing log (with rotation detection), filters lines in or out by text or regular expression, highlights log levels, HTTP status codes, request IDs and your own keywords, goes to a line, a percentage or a time, bookmarks lines, and exports filtered, highlighted, selected or bookmarked lines to a new file. Files over the editor's 10 MB limit are offered here automatically.
 - **Scratchpad** (**Tools → Open Scratchpad**, `Cmd/Ctrl+Shift+N`): a note with no file name and no Save dialog; it saves itself as you type and is there on the next launch
-- Crash recovery: after a crash or forced quit, ZITEXT offers to reopen your files and unsaved changes (a normal quit starts with a fresh window)
+- The files that were open when you quit open again at the next start (**Settings → Files → Reopen files from last time** turns this off)
+- Crash recovery: after a crash or forced quit, ZITEXT offers to reopen your files and unsaved changes
 
 ### Editing
 - Multiple tabs

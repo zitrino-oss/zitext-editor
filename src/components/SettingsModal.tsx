@@ -312,6 +312,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
     const [insertSpaces, setInsertSpaces] = useState(settings.insertSpaces);
     const [formatOnSave, setFormatOnSave] = useState(settings.formatOnSave);
     const [checkForUpdates, setCheckForUpdates] = useState(settings.checkForUpdates);
+    const [reopenFiles, setReopenFiles] = useState(settings.reopenFiles);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -328,6 +329,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
         setInsertSpaces(settings.insertSpaces);
         setFormatOnSave(settings.formatOnSave);
         setCheckForUpdates(settings.checkForUpdates);
+        setReopenFiles(settings.reopenFiles);
     }, [isOpen, settings]);
 
     // Show theme, font and size changes as they are picked.
@@ -341,7 +343,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
         onSave({
             theme, fontFamily, uiFont, fontSize, wordWrap, autosave, autosaveDelay,
             showMinimap, enableColumnSelection, tabSize,
-            insertSpaces, formatOnSave, checkForUpdates,
+            insertSpaces, formatOnSave, checkForUpdates, reopenFiles,
         });
         onClose();
     };
@@ -398,6 +400,9 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, onPreview }: 
 
                         {activeTab === 'files' && (
                             <>
+                                <SectionHeader title="Startup" />
+                                <Toggle label="Reopen files from last time" description="Open the files that were open when you last quit ZITEXT" checked={reopenFiles} onChange={setReopenFiles} />
+
                                 <SectionHeader title="Saving" />
                                 <SelectRow label="Autosave" value={autosave} onChange={(v) => setAutosave(v as 'off' | 'afterDelay' | 'onFocusChange')}
                                     options={[{ value: 'off', label: 'Off' }, { value: 'afterDelay', label: 'After Delay' }, { value: 'onFocusChange', label: 'On Focus Change' }]} />

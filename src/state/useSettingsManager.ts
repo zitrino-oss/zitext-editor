@@ -42,6 +42,7 @@ const DEFAULT_SETTINGS: Settings = {
     sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
     sidebarCollapsed: false,
     activeTabPath: null,
+    reopenFiles: true,
     enableColumnSelection: false,
 
     // Indentation and formatting

@@ -48,6 +48,7 @@ vi.mock('../utils/fileOperations', async (importOriginal) => {
         ...actual,
         readFileContent: vi.fn(async (path: string): Promise<FileReadResult> => {
             const delay = env.readDelays.get(path);
+            if (delay === Infinity) return new Promise(() => {});
             if (delay) await new Promise(resolve => setTimeout(resolve, delay));
             const failure = env.readErrors.get(path);
             if (failure) throw new Error(failure);
@@ -55,6 +56,8 @@ vi.mock('../utils/fileOperations', async (importOriginal) => {
             if (content === undefined) throw new Error(`No such file: ${path}`);
             return { content, encoding: 'UTF-8', modified: 1, size: content.length, hash: `hash:${content}`, identity: path } as FileReadResult;
         }),
+        saveFileDialog: vi.fn(async () => '/elsewhere/new.txt'),
+        writeFileContent: vi.fn(async () => ({ modified: 2, size: 4, hash: 'hash:new' })),
         addRecentFile: vi.fn(async () => {}),
         rebuildNativeMenu: vi.fn(async () => {}),
         saveSession: vi.fn(async () => {}),
@@ -63,7 +66,7 @@ vi.mock('../utils/fileOperations', async (importOriginal) => {
 
 import { useEditorState } from './useEditorState';
 import { markOpenListenersReady } from '../utils/openRequests';
-import { rebuildNativeMenu, saveSession } from '../utils/fileOperations';
+import { addRecentFile, rebuildNativeMenu, saveSession } from '../utils/fileOperations';
 
 // App registers its open-file/open-folder listeners first; there is no App here.
 markOpenListenersReady();
@@ -89,7 +92,7 @@ async function waitUntil(condition: () => boolean, timeoutMs = 3000) {
 }
 let unmount: () => void;
 
-async function start() {
+function mount() {
     const ref = { current: undefined as unknown as ReturnType<typeof useEditorState> };
     function Probe() {
         ref.current = useEditorState();
@@ -99,6 +102,10 @@ async function start() {
     act(() => root.render(<Probe />));
     state = ref;
     unmount = () => act(() => root.unmount());
+}
+
+async function start() {
+    mount();
     await waitUntil(() => state.current.isLoading === false);
 }
 
@@ -189,13 +196,198 @@ describe('Launching with a file after a crash', () => {
     });
 });
 
+describe('Opening the files of the last quit again', () => {
+    const closed = (path: string, extra: Partial<SessionFile> = {}): SessionFile => ({
+        path, cursor_line: 1, cursor_column: 1, closed: true, ...extra,
+    });
+
+    it('brings the tabs back as they were, in order, whatever is read first', async () => {
+        for (const name of ['one', 'two', 'three', 'four']) env.files.set(`/project/${name}.txt`, name);
+        env.readDelays.set('/project/one.txt', 90);
+        env.readDelays.set('/project/three.txt', 45);
+        env.commands.set('get_last_session', [
+            closed('/project/one.txt', { is_pinned: true }),
+            closed('/project/two.txt', { is_active: true, cursor_line: 12, cursor_column: 3, scroll_top: 40 }),
+            closed('/project/three.txt'),
+            closed('/project/four.txt'),
+        ]);
+        await start();
+
+        expect(state.current.tabs.map(t => t.title)).toEqual(['one.txt', 'two.txt', 'three.txt', 'four.txt']);
+        expect(state.current.tabs.map(t => !!t.isPinned)).toEqual([true, false, false, false]);
+        expect(state.current.activeTab).toMatchObject({ title: 'two.txt', cursorLine: 12, cursorColumn: 3, scrollTop: 40 });
+        expect(state.current.tabs.some(t => t.isDirty)).toBe(false);
+        expect(env.showWarning).not.toHaveBeenCalled();
+    });
+
+    it('shows the last tab when the one that was active did not come back', async () => {
+        for (const name of ['one', 'two']) env.files.set(`/project/${name}.txt`, name);
+        env.readDelays.set('/project/one.txt', 45);
+        env.commands.set('get_last_session', [closed('/project/one.txt'), closed('/project/two.txt')]);
+        await start();
+        expect(state.current.activeTab?.title).toBe('two.txt');
+    });
+
+    it('asks nothing about them and leaves the recent files as they are', async () => {
+        const { ask } = await import('@tauri-apps/plugin-dialog');
+        vi.mocked(ask).mockClear();
+        vi.mocked(addRecentFile).mockClear();
+        env.files.set('/project/big.txt', 'x'.repeat(2 * 1024 * 1024));
+        env.files.set('/project/mixed.txt', 'a\r\nb\nc');
+        env.commands.set('get_last_session', [closed('/project/big.txt'), closed('/project/mixed.txt')]);
+        await start();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+        expect(state.current.tabs.map(t => t.title)).toEqual(['big.txt', 'mixed.txt']);
+        expect(ask).not.toHaveBeenCalled();
+        expect(env.showWarning).not.toHaveBeenCalled();
+        expect(addRecentFile).not.toHaveBeenCalled();
+    });
+
+    it('mentions files that are gone once, and opens the others', async () => {
+        env.files.set('/project/here.txt', 'here');
+        env.commands.set('get_last_session', [
+            closed('/project/gone.txt', { is_active: true }), closed('/project/here.txt'), closed('/project/moved.txt'),
+        ]);
+        await start();
+
+        expect(state.current.tabs.map(t => t.title)).toEqual(['here.txt']);
+        expect(state.current.activeTab?.title).toBe('here.txt');
+        expect(env.showError).not.toHaveBeenCalled();
+        expect(env.showWarning).toHaveBeenCalledTimes(1);
+        expect(env.showWarning).toHaveBeenCalledWith(expect.stringContaining('2 file(s) from last time could not be opened ("gone.txt", "moved.txt")'));
+    });
+
+    it('gives up on a slow file without losing the others or adding it later', async () => {
+        const names = ['1', '2', '3', '4', '5', '6', '7'].map(name => `/project/${name}.txt`);
+        for (const name of names) env.files.set(name, name);
+        env.files.set('/share/slow.txt', 'slow');
+        env.readDelays.set('/share/slow.txt', 300);
+        env.commands.set('get_last_session', [closed('/share/slow.txt'), ...names.map(name => closed(name))]);
+        // The limit for reading one file, shortened.
+        const later = window.setTimeout.bind(window);
+        const timers = vi.spyOn(window, 'setTimeout').mockImplementation(((run: () => void, delay?: number) =>
+            later(run, delay === 5_000 ? 50 : delay)) as typeof window.setTimeout);
+        try {
+            await start();
+        } finally {
+            timers.mockRestore();
+        }
+        const active = state.current.activeTabId;
+        expect(state.current.tabs.map(t => t.path)).toEqual(names);
+        expect(env.showWarning).toHaveBeenCalledWith(expect.stringContaining('"slow.txt"'));
+
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+        expect(state.current.tabs.map(t => t.path)).toEqual(names);
+        expect(state.current.activeTabId).toBe(active);
+    });
+
+    it('does not touch files the backend could not reach', async () => {
+        env.files.set('/project/here.txt', 'here');
+        env.files.set('/share/a.txt', 'would open');
+        env.commands.set('get_last_session', [closed('/share/a.txt', { unavailable: true }), closed('/project/here.txt')]);
+        await start();
+        expect(state.current.tabs.map(t => t.title)).toEqual(['here.txt']);
+        expect(env.showWarning).toHaveBeenCalledWith(expect.stringContaining('"a.txt"'));
+    });
+
+    it('shows a file that is requested during startup, also when it was open before', async () => {
+        for (const name of ['one', 'two']) env.files.set(`/project/${name}.txt`, name);
+        env.readDelays.set('/project/one.txt', 150);
+        env.commands.set('get_last_session', [closed('/project/one.txt', { is_active: true }), closed('/project/two.txt')]);
+        mount();
+        await waitUntil(() => env.invoked.includes('get_last_session'));
+        await act(async () => { await state.current.openRequestedFile('/project/two.txt'); });
+        await waitUntil(() => state.current.isLoading === false);
+        expect(state.current.tabs.map(t => t.title)).toEqual(['one.txt', 'two.txt']);
+        expect(state.current.activeTab?.title).toBe('two.txt');
+    });
+
+    it('shows the tab that was active when the launched file cannot be opened', async () => {
+        for (const name of ['one', 'two']) env.files.set(`/project/${name}.txt`, name);
+        env.commands.set('get_startup_args', ['/project/missing.txt']);
+        env.commands.set('get_last_session', [closed('/project/one.txt', { is_active: true }), closed('/project/two.txt')]);
+        await start();
+        expect(state.current.activeTab?.title).toBe('one.txt');
+    });
+
+    it('opens them next to a launched file, which becomes active', async () => {
+        for (const name of ['one', 'two', 'launched']) env.files.set(`/project/${name}.txt`, name);
+        env.commands.set('get_startup_args', ['/project/launched.txt']);
+        env.commands.set('get_last_session', [closed('/project/one.txt', { is_active: true }), closed('/project/two.txt')]);
+        await start();
+        expect(state.current.tabs.map(t => t.title)).toEqual(['one.txt', 'two.txt', 'launched.txt']);
+        expect(state.current.activeTab?.title).toBe('launched.txt');
+    });
+});
+
+describe('What a quit leaves for the next launch', () => {
+    it('is the files that are open, without text, not the untitled documents', async () => {
+        env.files.set('/project/a.txt', 'a on disk');
+        env.commands.set('get_last_session', [
+            { path: 'Untitled-1', cursor_line: 1, cursor_column: 1, is_untitled: true, content: 'scratch' },
+            dirtyEntry('/project/a.txt', 'unsaved edits', { cursor_line: 4, is_active: true }),
+        ]);
+        await start();
+        act(() => state.current.togglePinTab(state.current.tabs[1].id));
+
+        expect(state.current.beginClose()).toEqual({ session: [{
+            path: '/project/a.txt', cursor_line: 4, cursor_column: 1, scroll_top: 0, scroll_left: 0,
+            is_active: true, is_pinned: true,
+        }] });
+    });
+
+    it('includes a new document that was saved a moment before', async () => {
+        env.commands.set('get_last_session', []);
+        await start();
+        let left: unknown;
+        // "Save All & Quit": the tab has its path, but React hasn't rendered it.
+        await act(async () => {
+            await state.current.saveFile(state.current.tabs[0].id);
+            expect(state.current.tabs[0].path).toBeNull();
+            left = state.current.beginClose();
+        });
+        expect(left).toEqual({ session: [expect.objectContaining({ path: '/elsewhere/new.txt', is_active: true })] });
+    });
+
+    it('is the stored session while startup is still opening it', async () => {
+        env.files.set('/project/a.txt', 'a');
+        env.readDelays.set('/project/a.txt', 200);
+        const quitNormally = [{ path: '/project/a.txt', cursor_line: 1, cursor_column: 1, closed: true }];
+        for (const [stored, expected] of [
+            [quitNormally, { session: quitNormally }],
+            [[dirtyEntry('/project/a.txt', 'unsaved')], { keepSession: true }],
+        ] as const) {
+            env.invoked.length = 0;
+            env.commands.set('get_last_session', stored);
+            mount();
+            await waitUntil(() => env.invoked.includes('get_last_session'));
+            expect(state.current.beginClose()).toEqual(expected);
+            await waitUntil(() => state.current.isLoading === false);
+            unmount();
+        }
+    });
+});
+
 describe('The macOS menu', () => {
     it('gets the recent files at every start, also when no file is opened', async () => {
         vi.mocked(rebuildNativeMenu).mockClear();
         env.commands.set('get_last_session', []);
         await start();
         expect(state.current.tabs.map(t => t.path)).toEqual([null]);
-        expect(rebuildNativeMenu).toHaveBeenCalled();
+        await waitUntil(() => vi.mocked(rebuildNativeMenu).mock.calls.length > 0);
+    });
+
+    it('is made after the launched file is among them', async () => {
+        const order: string[] = [];
+        vi.mocked(addRecentFile).mockImplementationOnce(async path => { order.push(path); });
+        vi.mocked(rebuildNativeMenu).mockImplementationOnce(async () => { order.push('menu'); });
+        env.files.set('/project/launched.txt', 'launched');
+        env.commands.set('get_startup_args', ['/project/launched.txt']);
+        env.commands.set('get_last_session', []);
+        await start();
+        await waitUntil(() => order.length === 2);
+        expect(order).toEqual(['/project/launched.txt', 'menu']);
     });
 });
 

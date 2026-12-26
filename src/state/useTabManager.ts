@@ -370,6 +370,13 @@ export function useTabManager() {
         });
     }, []);
 
+    /** Puts these tabs first, in this order. Other tabs follow as they were. */
+    const orderTabs = useCallback((tabIds: string[]): void => {
+        const places = new Map(tabIds.map((id, index) => [id, index]));
+        const place = (tab: Tab) => places.get(tab.id) ?? tabIds.length;
+        setTabs(prev => [...prev].sort((a, b) => place(a) - place(b)));
+    }, []);
+
     /**
      * Get active tab
      */
@@ -437,6 +444,7 @@ export function useTabManager() {
         markExternallyModified,
         clearExternalModification,
         reorderTabs,
+        orderTabs,
         findTabIdByPath,
         getTabIds,
     };

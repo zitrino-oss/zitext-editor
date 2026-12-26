@@ -106,6 +106,22 @@ describe('font size setting', () => {
     });
 });
 
+describe('reopening files', () => {
+    it('can be turned off in Settings', () => {
+        const onSave = vi.fn();
+        const host = render(<SettingsModal isOpen onClose={() => {}} onSave={onSave}
+            settings={{ fontSize: 14, theme: 'dark', keybindings: {}, reopenFiles: true } as unknown as Settings} />);
+        const press = (text: string) => {
+            const buttons = [...host.querySelectorAll<HTMLElement>('button, .s-row-toggle')];
+            act(() => buttons.find(button => button.textContent?.startsWith(text))!.click());
+        };
+        press('Files');
+        press('Reopen files from last time');
+        press('Save');
+        expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ reopenFiles: false }));
+    });
+});
+
 describe('recording a shortcut with the + key', () => {
     it('stores "Plus", which parses back to the + key', () => {
         const onSave = vi.fn();

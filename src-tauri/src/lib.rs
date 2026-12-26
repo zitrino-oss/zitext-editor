@@ -87,6 +87,10 @@ fn set_session_decision(restore: bool) {
 static SESSION_LATE_RESTORE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Set once this run of the app has stored its own tabs, with nothing left in
+/// between of an earlier session that the user has not agreed to restore.
+static SESSION_IS_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// True while the stored session must be preserved untouched: the restore
 /// prompt is unanswered, or a late answer has not been consumed yet.
 fn session_snapshot_blocked() -> bool {
@@ -243,6 +247,9 @@ impl SearchBudget {
 //   - A recent-files / last-session grant, issued by `grant_recent_path` for
 //       paths the user previously opened (in-app Recent Files / Welcome screen),
 //       plus the macOS native recent-files menu and OS drag-and-drop.
+//   - A grant for each file of the last session, issued at startup: after a
+//       crash when the user agrees, after a normal quit unless the user turned
+//       it off (`was_quit_normally`).
 //
 // Commands operating on the app's own config dir (read_settings, write_settings,
 // save_session, get_last_session, get_recent_files, add_recent_file,
@@ -809,6 +816,9 @@ struct AppSettings {
     /// Window size and position at the last quit (backend-owned).
     #[serde(default)]
     window_state: Option<WindowState>,
+    /// Open the files again that were open when the app was quit.
+    #[serde(default = "default_reopen_files")]
+    reopen_files: bool,
     #[serde(default = "default_enable_column_selection")]
     enable_column_selection: bool,
 
@@ -839,6 +849,9 @@ fn default_editor_theme() -> String {
 }
 fn default_sidebar_width() -> u32 {
     250
+}
+fn default_reopen_files() -> bool {
+    true
 }
 fn default_enable_column_selection() -> bool {
     false
@@ -872,6 +885,15 @@ struct SessionFile {
     /// active_tab_path via the redacted `read_settings`.
     #[serde(default)]
     is_active: bool,
+    #[serde(default)]
+    is_pinned: bool,
+    /// The app was quit with this file open, not interrupted, so it is opened
+    /// again without a question (backend-owned, see `session_after_quit`).
+    #[serde(default)]
+    closed: bool,
+    /// Tells the renderer that a `closed` file can't be opened again.
+    #[serde(default)]
+    unavailable: bool,
     /// Content preserved for untitled files (and dirty saved files) so they
     /// survive crashes and restarts. Capped by the renderer to avoid bloating
     /// the session file.
@@ -920,6 +942,7 @@ impl Default for AppSettings {
             sidebar_collapsed: false,
             active_tab_path: None,
             window_state: None,
+            reopen_files: true,
             enable_column_selection: false,
             tab_size: 4,
             insert_spaces: true,
@@ -1535,7 +1558,7 @@ async fn read_file_content(path: String) -> Result<FileReadResult, String> {
     dlog!("Request to read file: {}", path);
 
     // Reads require a live grant. Recent-files / session-restore reopens get
-    // grants from the session-restore prompt at launch and from Recent-Files
+    // grants at launch (see `was_quit_normally`) and from Recent-Files
     // menu clicks — never from the renderer auto-claiming a path is "recent".
     let validated_path = match authorize_path(&path) {
         Ok(p) => {
@@ -2140,7 +2163,11 @@ async fn save_session(
     let (session, active_tab_path) = session_to_store(session, active_tab_path, unrestored);
     settings.last_session = session;
     settings.active_tab_path = active_tab_path;
-    write_settings_to_disk(app, settings).await
+    write_settings_to_disk(app, settings).await?;
+    if !late {
+        SESSION_IS_OWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 /// The session to write for a snapshot. Only the renderer's own entries are
@@ -2157,6 +2184,108 @@ fn session_to_store(
         trim_session_content(&mut session);
     }
     (session, active_tab_path)
+}
+
+/// The session to keep when the app is quit: the files that are `open`, for the
+/// next launch. Unsaved text is not kept, because the user was asked about it.
+/// Neither are files that a `zitext --wait` command is waiting for, such as a
+/// commit message: that command is over once the app has quit.
+fn session_after_quit(
+    mut open: Vec<SessionFile>,
+    waited_for: &HashSet<String>,
+) -> (Vec<SessionFile>, Option<String>) {
+    open.retain(|entry| !entry.is_untitled);
+    let active = open.iter().find(|entry| entry.is_active);
+    let active = active.map(|entry| entry.path.clone());
+    let active = validate_session_entries(&mut open, active);
+    open.retain(|entry| !waited_for.contains(&entry.path));
+    for entry in &mut open {
+        entry.content = None;
+        entry.is_dirty = false;
+        entry.base_version = None;
+        entry.closed = true;
+    }
+    let active = active.filter(|path| !waited_for.contains(path));
+    (open, active)
+}
+
+/// Whether the app was quit with these files open, so that opening them again
+/// needs no question. Never the case when there is unsaved text to recover.
+fn was_quit_normally(session: &[SessionFile]) -> bool {
+    let closed = |entry: &SessionFile| entry.closed && !entry.is_untitled;
+    !session.is_empty() && (session.iter()).all(|entry| closed(entry) && entry.content.is_none())
+}
+
+/// Called when the files of a normal quit are about to be opened again. If that
+/// brings the app down, the next launch asks instead of doing the same again.
+async fn ask_at_next_launch(app: tauri::AppHandle) -> Result<(), String> {
+    let _guard = settings_lock().lock().await;
+    let mut settings = load_settings(app.clone()).await?;
+    for entry in &mut settings.last_session {
+        entry.closed = false;
+    }
+    write_settings_to_disk(app, settings).await
+}
+
+/// Gives access to each of the files again, and says for which it worked. A
+/// look at a file on a network drive that doesn't answer can take minutes.
+/// That must not keep the window from opening or affect the other files.
+async fn grant_each(
+    files: Vec<PathBuf>,
+    limit: std::time::Duration,
+    grant: fn(&std::path::Path) -> bool,
+) -> Vec<bool> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let looks: Vec<_> = files
+        .into_iter()
+        .map(|file| tauri::async_runtime::spawn_blocking(move || grant(&file)))
+        .collect();
+    let mut granted = Vec::new();
+    for look in looks {
+        let answer = tokio::time::timeout_at(deadline, look).await;
+        granted.push(matches!(answer, Ok(Ok(true))));
+    }
+    granted
+}
+
+/// Marks the last snapshot like a normal quit, if it has no unsaved text.
+fn close_snapshot(session: &mut Vec<SessionFile>, waited_for: &HashSet<String>) -> bool {
+    if (session.iter()).any(|entry| entry.is_untitled || entry.content.is_some()) {
+        return false;
+    }
+    session.retain(|entry| !waited_for.contains(&entry.path));
+    for entry in session {
+        entry.closed = true;
+    }
+    true
+}
+
+/// macOS ends the app without asking it when the user quits it in the Dock,
+/// logs out or shuts down. The files that were open are in the last snapshot.
+fn note_unannounced_quit(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if close_confirmed().load(SeqCst) || !SESSION_IS_OWN.load(SeqCst) {
+        return;
+    }
+    let Ok(config_path) = get_config_path(app.clone()) else {
+        return;
+    };
+    // A snapshot may be on its way to the disk.
+    let started = std::time::Instant::now();
+    let _guard = loop {
+        if let Ok(guard) = settings_lock().try_lock() {
+            break guard;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(1) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if let Ok(mut settings) = load_settings_from_path(&config_path) {
+        if close_snapshot(&mut settings.last_session, &waited_for()) {
+            let _ = write_settings_files(&config_path, &settings);
+        }
+    }
 }
 
 /// A snapshot taken while a late "Restore" is pending: the renderer's tabs
@@ -2207,6 +2336,7 @@ fn validate_session_entries(
         if entry.path.len() > 32 * 1024 {
             return false;
         }
+        (entry.closed, entry.unavailable) = (false, false);
         if entry
             .base_version
             .as_ref()
@@ -2268,7 +2398,7 @@ fn trim_session_content(session: &mut Vec<SessionFile>) {
 
 #[tauri::command]
 async fn get_last_session(app: tauri::AppHandle) -> Result<Vec<SessionFile>, String> {
-    let settings = load_settings(app).await?;
+    let mut settings = load_settings(app.clone()).await?;
     if settings.last_session.is_empty() {
         return Ok(Vec::new());
     }
@@ -2306,6 +2436,16 @@ async fn get_last_session(app: tauri::AppHandle) -> Result<Vec<SessionFile>, Str
     if restore {
         // This fetch consumes a late "Restore"; snapshots may resume.
         SESSION_LATE_RESTORE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if was_quit_normally(&settings.last_session) {
+            let _ = ask_at_next_launch(app).await;
+            let files = settings.last_session.iter();
+            let files = files.map(|entry| PathBuf::from(&entry.path)).collect();
+            let limit = std::time::Duration::from_secs(4);
+            let granted = grant_each(files, limit, grant_stored_file).await;
+            for (entry, granted) in settings.last_session.iter_mut().zip(granted) {
+                entry.unavailable = !granted;
+            }
+        }
     }
 
     Ok(filter_session_for_restore(settings.last_session, restore))
@@ -2749,6 +2889,15 @@ fn release_wait_locks(path: String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The documents that a `zitext --wait` command is waiting for.
+fn waited_for() -> HashSet<String> {
+    let locks = WAIT_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    locks
+        .lock()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Removes all outstanding --wait locks. This is used on a confirmed clean
@@ -5112,27 +5261,45 @@ async fn confirm_app_close(
     window: tauri::WebviewWindow,
     token: String,
     keep_session: Option<bool>,
+    session: Option<Vec<SessionFile>>,
 ) -> Result<(), String> {
     if !consume_close_request_token(&token) {
         return Err("No matching native close request is pending".to_string());
     }
     close_confirmed().store(true, std::sync::atomic::Ordering::SeqCst);
-    // Clear the saved session synchronously so the next launch starts fresh.
-    // This replaces the renderer's fire-and-forget beforeunload clear, which
-    // could race teardown and leave a stale session (spurious restore prompt).
+    // Replace the recovery data synchronously: with the files that are open
+    // (`session`), or with nothing if the user wants each launch to start
+    // fresh. The renderer can't do it later, while the window is going away.
     // Crash/kill paths skip this and still restore from the periodic snapshot.
     // If the restore prompt for the previous session was never resolved, keep
     // that session: quitting is not a decision to discard its recovery data,
-    // and the next launch asks again. The renderer's crash screen also asks to
-    // keep it (`keep_session`), because the last periodic snapshot is the only
-    // copy of the unsaved work that was open when the UI failed.
-    let clear_session = !session_snapshot_blocked() && !keep_session.unwrap_or(false);
+    // and the next launch asks again. The renderer also asks to keep it
+    // (`keep_session`) from its crash screen, because the last periodic
+    // snapshot is the only copy of the unsaved work that was open when the UI
+    // failed, and while startup is still opening the files of the last session.
+    let replace_session = !session_snapshot_blocked() && !keep_session.unwrap_or(false);
+    let mut left_open = None;
+    if replace_session {
+        // Looks for each file. If a network drive doesn't answer, the last
+        // snapshot stays, and the next launch asks.
+        let (open, waited_for) = (session.unwrap_or_default(), waited_for());
+        let look =
+            tauri::async_runtime::spawn_blocking(move || session_after_quit(open, &waited_for));
+        let limit = std::time::Duration::from_secs(3);
+        left_open = tokio::time::timeout(limit, look)
+            .await
+            .ok()
+            .and_then(Result::ok);
+    }
     {
         let _guard = settings_lock().lock().await;
         if let Ok(mut settings) = load_settings(app.clone()).await {
-            if clear_session {
-                settings.last_session = Vec::new();
-                settings.active_tab_path = None;
+            if let Some(left_open) = left_open {
+                (settings.last_session, settings.active_tab_path) = if settings.reopen_files {
+                    left_open
+                } else {
+                    (Vec::new(), None)
+                };
             }
             // Remember where the window was, for the next launch. While
             // maximized, keep the size it had before (if known).
@@ -5532,7 +5699,9 @@ pub fn run() {
             // Session-restore consent is security-sensitive because accepting
             // it releases previous file paths and unsaved content to the
             // renderer. Collect the decision in a native dialog so compromised
-            // renderer JavaScript cannot approve its own access.
+            // renderer JavaScript cannot approve its own access. The files that
+            // were open at a normal quit need no question: the user has decided
+            // that in Settings, and there is no unsaved content among them.
             let handle_for_restore = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -5554,6 +5723,12 @@ pub fn run() {
 
                 if file_paths.is_empty() {
                     set_session_decision(true);
+                    return;
+                }
+
+                // `get_last_session` gives access to them.
+                if was_quit_normally(&settings.last_session) {
+                    set_session_decision(settings.reopen_files);
                     return;
                 }
 
@@ -5689,6 +5864,7 @@ pub fn run() {
                     }
                 }
                 tauri::RunEvent::Exit => {
+                    note_unannounced_quit(app_handle);
                     cleanup_wait_locks();
                     #[cfg(target_os = "macos")]
                     macos_single_instance::cleanup();
@@ -5742,6 +5918,9 @@ mod tests {
             is_untitled,
             is_dirty: false,
             is_active: false,
+            is_pinned: false,
+            closed: false,
+            unavailable: false,
             content: is_untitled.then(String::new),
             base_version: None,
         }
@@ -6244,6 +6423,142 @@ mod tests {
         assert_eq!(session.len(), 2);
         assert_eq!(session[0].content.as_deref(), Some("unsaved edits"));
         assert_eq!(session[1].content.as_deref(), Some("scratch"));
+    }
+
+    #[test]
+    fn a_normal_quit_keeps_the_open_files_but_no_unsaved_text() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let open = |name: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, name).expect("write fixture");
+            grant_file(&path);
+            clean_path(authorize_path(path.to_str().unwrap()).unwrap())
+        };
+        let (first, edited, message) = (open("b.txt"), open("a.txt"), open("COMMIT_EDITMSG"));
+        let never_opened = directory.path().join("secret.txt");
+        fs::write(&never_opened, "secret").unwrap();
+
+        let mut pinned = session_file(first.clone(), false);
+        (pinned.is_pinned, pinned.cursor_line) = (true, 7);
+        let mut dirty = session_file(edited.clone(), false);
+        (dirty.is_dirty, dirty.is_active) = (true, true);
+        dirty.content = Some("the user chose Don't Save".into());
+        dirty.base_version = Some(SessionDiskVersion {
+            modified: 1,
+            size: 1,
+            hash: "1".into(),
+        });
+        let mut untitled = session_file("Untitled-1".into(), true);
+        untitled.content = Some("discarded too".into());
+        let tabs = vec![
+            untitled,
+            pinned,
+            session_file(message.clone(), false),
+            session_file(never_opened.to_string_lossy().into(), false),
+            dirty,
+        ];
+
+        let (kept, active) = session_after_quit(tabs, &HashSet::from([message]));
+        let paths: Vec<_> = kept.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, [&first, &edited]);
+        assert_eq!(active, Some(edited));
+        assert!(kept[0].is_pinned && kept[0].cursor_line == 7);
+        assert!(kept.iter().all(|entry| entry.content.is_none()
+            && !entry.is_dirty
+            && entry.base_version.is_none()));
+        assert!(was_quit_normally(&kept));
+        // As read back from the file at the next launch.
+        let json = serde_json::to_string(&kept).unwrap();
+        assert!(was_quit_normally(
+            &serde_json::from_str::<Vec<_>>(&json).unwrap()
+        ));
+
+        // Nothing open.
+        assert!(session_after_quit(Vec::new(), &HashSet::new()).0.is_empty());
+    }
+
+    #[test]
+    fn only_a_normal_quit_opens_files_again_without_a_question() {
+        let file = |closed: bool| {
+            let mut entry = session_file("/work/a.txt".into(), false);
+            entry.closed = closed;
+            entry
+        };
+        assert!(!was_quit_normally(&[]));
+        assert!(was_quit_normally(&[file(true), file(true)]));
+        assert!(!was_quit_normally(&[file(true), file(false)]));
+        let mut unsaved = file(true);
+        unsaved.content = Some("edits".into());
+        assert!(!was_quit_normally(&[file(true), unsaved]));
+        let mut untitled = session_file("Untitled-1".into(), true);
+        untitled.closed = true;
+        assert!(!was_quit_normally(&[file(true), untitled]));
+        // Written by a version that did not have the mark yet.
+        let old = r#"[{"path":"/work/a.txt","cursor_line":1,"cursor_column":1}]"#;
+        let old: Vec<SessionFile> = serde_json::from_str(old).unwrap();
+        assert!(!was_quit_normally(&old));
+
+        // A snapshot from the renderer can't carry the mark: after a crash the
+        // user is asked, whatever it sent.
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("open.txt");
+        fs::write(&path, "text").unwrap();
+        grant_file(&path);
+        let mut sent = session_file(path.to_string_lossy().into(), false);
+        sent.closed = true;
+        let (stored, _) = session_to_store(vec![sent], None, None);
+        assert_eq!(stored.len(), 1);
+        assert!(!was_quit_normally(&stored));
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_affects_only_its_own_files() {
+        fn grant(file: &std::path::Path) -> bool {
+            if file.starts_with("/share") {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            !file.ends_with("gone.txt")
+        }
+        let files = ["/share/1", "/share/2", "/a.txt", "/gone.txt", "/b.txt"];
+        let files = files.map(PathBuf::from).to_vec();
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(300);
+        let granted = tauri::async_runtime::block_on(grant_each(files, limit, grant));
+        assert_eq!(granted, [false, false, true, false, true]);
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn a_quit_the_app_is_not_asked_about_counts_as_normal_without_unsaved_text() {
+        let file = |path: &str| session_file(path.into(), false);
+        let waited_for = HashSet::from(["/work/COMMIT_EDITMSG".to_string()]);
+
+        let mut session = vec![file("/work/a.txt"), file("/work/COMMIT_EDITMSG")];
+        assert!(close_snapshot(&mut session, &waited_for));
+        assert_eq!(session.len(), 1);
+        assert!(was_quit_normally(&session));
+
+        let mut unsaved = file("/work/b.txt");
+        unsaved.content = Some("edits".into());
+        for recoverable in [unsaved, session_file("Untitled-1".into(), true)] {
+            let mut session = vec![file("/work/a.txt"), recoverable];
+            assert!(!close_snapshot(&mut session, &waited_for));
+            assert!(session.iter().all(|entry| !entry.closed));
+            assert_eq!(session.len(), 2);
+        }
+    }
+
+    #[test]
+    fn files_are_reopened_unless_the_user_turned_it_off() {
+        assert!(AppSettings::default().reopen_files);
+        // Settings of a version without this choice.
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("reopenFiles").unwrap();
+        let old: AppSettings = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.reopen_files);
+        json["reopenFiles"] = false.into();
+        let off: AppSettings = serde_json::from_value(json).unwrap();
+        assert!(!preserve_authority_settings(off, &old).reopen_files);
     }
 
     #[test]

@@ -58,6 +58,8 @@ export interface Settings {
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   activeTabPath: string | null;
+  /** Open the files again that were open when the app was quit. */
+  reopenFiles: boolean;
   enableColumnSelection: boolean;
 
   // Indentation and formatting
@@ -83,6 +85,12 @@ export interface SessionFile {
   // Marks the tab that was active, so restore can reselect it without
   // active_tab_path being exposed via the (redacted) read_settings.
   is_active?: boolean;
+  is_pinned?: boolean;
+  // The app was quit normally with this file open (as opposed to a crash). Set
+  // by the backend; what the renderer sends is ignored.
+  closed?: boolean;
+  // A `closed` file that is gone or can't be reached.
+  unavailable?: boolean;
   content?: string;
   // For a dirty saved file: the on-disk version its unsaved edits were based
   // on. Restore treats a different current version as a conflict instead of

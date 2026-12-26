@@ -153,6 +153,28 @@ async function writeWithConflictConfirmation(
     }
 }
 
+/**
+ * What opening a file leaves out:
+ * - 'failures': messages about a file that can't be opened. The caller reports
+ *   it (session restore opens unsaved edits of such a file as a Recovered tab,
+ *   with its own notice).
+ * - 'reopening': also everything meant for a file the user picks. It was open
+ *   when the app was quit, so its size and line endings are known, and it is
+ *   no more recent than the other recent files.
+ */
+export type OpenQuietly = 'no' | 'failures' | 'reopening';
+
+/** How long a file that is reopened may take to read. */
+const REOPEN_READ_LIMIT_MS = 5_000;
+
+/** Fails when `reading` takes too long. What it reads after that is dropped. */
+function withinLimit<T>(reading: Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error('The file took too long to read')), REOPEN_READ_LIMIT_MS);
+        reading.then(resolve, reject).finally(() => window.clearTimeout(timer));
+    });
+}
+
 export interface SaveOptions {
     /** Explicit user save (Ctrl+S, File > Save, save-on-close): advances the
      *  Revert baseline and shows a confirmation toast. */
@@ -181,6 +203,8 @@ export function useFileManager(
     onRecentFilesChanged?: () => Promise<void> | void
 ) {
     const openingFiles = useRef(new Map<string, Promise<string | null>>());
+    /** Updates of the recent files that leave the menu to the caller. */
+    const recentUpdates = useRef<Promise<void>[]>([]);
     // Read-only files the user chose to save anyway; later saves (including
     // autosave) don't ask again for them.
     const readOnlyAccepted = useRef(new Set<string>());
@@ -257,11 +281,7 @@ export function useFileManager(
         scrollTop: number = 0,
         scrollLeft: number = 0,
         skipMenuRebuild: boolean = false,
-        // The caller reports a failure itself (session restore opens unsaved
-        // edits of a file it can't reopen as a Recovered tab, with its own
-        // notice), so no message here: any (missing, too large, binary) would
-        // only repeat it.
-        callerReportsFailure: boolean = false,
+        quiet: OpenQuietly = 'no',
     ): Promise<string | null> => {
         try {
             // Check if file is already open BEFORE acquiring the lock so the
@@ -279,7 +299,9 @@ export function useFileManager(
             if (existingTabId) return focusExisting(existingTabId);
 
             startTimer('file-open');
-            const result = await readFileContent(path);
+            // A drive that is slow now must not add a tab, and take the focus,
+            // while the user is already typing in another one.
+            const result = await (quiet === 'reopening' ? withinLimit(readFileContent(path)) : readFileContent(path));
             // The backend's resolved path: another spelling of an open file
             // (symlink, letter case, relative CLI path) reuses its tab.
             path = result.path || path;
@@ -289,7 +311,7 @@ export function useFileManager(
             // Warn for large files (between the 1 MB warning threshold and the
             // 10 MB hard limit; files above the limit are rejected by the backend
             // before we ever get here).
-            if (result.size > LARGE_FILE_WARNING_BYTES) {
+            if (result.size > LARGE_FILE_WARNING_BYTES && quiet !== 'reopening') {
                 const sizeMB = (result.size / BYTES_PER_MB).toFixed(1);
                 const warnMB = (LARGE_FILE_WARNING_BYTES / BYTES_PER_MB).toFixed(0);
                 const maxMB = (MAX_FILE_SIZE_BYTES / BYTES_PER_MB).toFixed(0);
@@ -314,7 +336,7 @@ export function useFileManager(
             const language = detectLanguage(path);
             const lineEndings = analyzeLineEndings(result.content);
             const eol = lineEndings.eol;
-            if (lineEndings.mixed) {
+            if (lineEndings.mixed && quiet !== 'reopening') {
                 errorService.showWarning(
                     `"${baseName(path)}" mixes line-ending styles. ZITEXT keeps one style per document, ` +
                     `so editing and saving it will convert all line endings to ${lineEndings.normalizedTo}.`,
@@ -363,7 +385,8 @@ export function useFileManager(
             // the just-opened file off screen for a noticeable beat — especially
             // for files opened from the Explorer (which don't skip the rebuild).
             // A macrotask lets the editor render first, then the menu updates.
-            setTimeout(async () => {
+            const updateRecentFiles = async () => {
+                await new Promise(resolve => setTimeout(resolve, 0));
                 try {
                     await addRecentFile(path);
                     if (onRecentFilesChangedRef.current) {
@@ -375,12 +398,16 @@ export function useFileManager(
                 } catch (err) {
                     console.error('[openFile] deferred recent-files/menu update failed:', err);
                 }
-            }, 0);
+            };
+            if (quiet !== 'reopening') {
+                const update = updateRecentFiles();
+                if (skipMenuRebuild) recentUpdates.current.push(update);
+            }
 
             return newTab.id;
         } catch (error) {
             const msg = String(typeof error === 'string' ? error : (error instanceof Error ? error.message : error));
-            if (callerReportsFailure) {
+            if (quiet !== 'no') {
                 console.warn('[openFile] Could not reopen; the caller reports it:', path, msg);
                 return null;
             }
@@ -425,11 +452,11 @@ export function useFileManager(
         scrollTop: number = 0,
         scrollLeft: number = 0,
         skipMenuRebuild: boolean = false,
-        callerReportsFailure: boolean = false,
+        quiet: OpenQuietly = 'no',
     ): Promise<string | null> => {
         const pending = openingFiles.current.get(path);
         if (pending) return pending;
-        const opening = openFileOnce(path, cursorLine, cursorColumn, scrollTop, scrollLeft, skipMenuRebuild, callerReportsFailure)
+        const opening = openFileOnce(path, cursorLine, cursorColumn, scrollTop, scrollLeft, skipMenuRebuild, quiet)
             .finally(() => openingFiles.current.delete(path));
         openingFiles.current.set(path, opening);
         return opening;
@@ -893,8 +920,15 @@ export function useFileManager(
         });
     }, [getTabSaveSnapshot, findTabIdByPath, updateTab, markExternallyModified]);
 
+    /** For the caller that opened files without rebuilding the menu each time. */
+    const rebuildMenuOnce = useCallback(async (): Promise<void> => {
+        await Promise.all(recentUpdates.current.splice(0));
+        await rebuildNativeMenu();
+    }, []);
+
     return {
         openFile,
+        rebuildMenuOnce,
         openFileFromDialog,
         saveFile,
         saveFileAs,
