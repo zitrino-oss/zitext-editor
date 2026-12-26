@@ -266,6 +266,15 @@ fn second_run(place: &Path) {
     let folder = own_folder();
     let opened = place.join("opened.txt");
     assert!(fs::read(&opened).is_err(), "still readable");
+    // The Recent Files menu leaves out files that are gone. It is made before
+    // the app has access to any of them again.
+    let recent = |names: &[&str]| -> Vec<String> {
+        let paths = names.iter().map(|name| clean_path(place.join(name)));
+        paths.collect()
+    };
+    let shown = existing_recent_files(recent(&["opened.txt", "moved.txt", "new.txt"]));
+    let shown = tauri::async_runtime::block_on(shown);
+    assert_eq!(shown, recent(&["opened.txt", "new.txt"]));
     bookmarks::load(folder.join("bookmarks.json"));
 
     // Files of the project, before the project itself is open again.
