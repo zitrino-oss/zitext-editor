@@ -193,6 +193,9 @@ export function CompareView({
         if (!rightHost.current || !leftModel || !rightModel) return;
         const common: editor.IStandaloneEditorConstructionOptions = {
             automaticLayout: true,
+            // A link's hover is trusted markdown built from the text, so crafted
+            // text could put a clickable command in it.
+            links: false,
             minimap: { enabled: false },
             scrollBeyondLastLine: false,
             wordWrap: 'off', // filler alignment needs one row per line

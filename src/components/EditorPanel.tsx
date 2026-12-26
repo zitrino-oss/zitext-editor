@@ -519,6 +519,9 @@ export function EditorPanel({
                     fontSize,
                     fontFamily,
                     wordWrap: wordWrap ? 'on' : 'off',
+                    // A link's hover is trusted markdown built from the text, so crafted
+                    // text could put a clickable command in it.
+                    links: false,
                     readOnly: isReadOnly,
                     lineNumbers: 'on',
                     minimap: { enabled: showMinimap },

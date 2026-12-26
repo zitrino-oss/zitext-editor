@@ -1,5 +1,5 @@
 /** Background tasks and stale results. */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runHeavyTask } from './heavyTaskRunner';
 import { applyDataTransformAsync } from './dataTransform';
 
@@ -40,6 +40,25 @@ describe('stopping a background task', () => {
         controller.abort();
         await expect(runHeavyTaskOffThread({ kind: 'minifyJson', text: '{}' }, undefined, controller.signal))
             .rejects.toBeInstanceOf(HeavyTaskAborted);
+    });
+
+    it('starts no worker for a task aborted while the worker code was loading', async () => {
+        const started = vi.fn();
+        vi.stubGlobal('Worker', class {});
+        vi.doMock('../workers/heavyTasks.worker?worker', () => ({
+            default: class { constructor() { started(); } postMessage() {} terminate() {} },
+        }));
+        try {
+            const { HeavyTaskAborted, runHeavyTaskOffThread } = await import('./heavyTasks');
+            const controller = new AbortController();
+            const task = runHeavyTaskOffThread({ kind: 'minifyJson', text: '{}' }, 1000, controller.signal);
+            controller.abort();
+            await expect(task).rejects.toBeInstanceOf(HeavyTaskAborted);
+            expect(started).not.toHaveBeenCalled();
+        } finally {
+            vi.doUnmock('../workers/heavyTasks.worker?worker');
+            vi.unstubAllGlobals();
+        }
     });
 
     it('counts every match when asked to (a mark runs over the whole text)', () => {

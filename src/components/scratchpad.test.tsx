@@ -101,6 +101,7 @@ describe('Scratchpad', () => {
         await settle();
         const [editor] = fake.created;
         expect(editor.model.getValue()).toBe('from last time');
+        expect(editor.options.links).toBe(false);
         expect(editor.actions).toEqual(['zitext.clipboardCopy', 'zitext.clipboardCut', 'zitext.clipboardPaste']);
         editor.model.type('SELECT 1;');
         editor.model.type('SELECT 1; -- notes');

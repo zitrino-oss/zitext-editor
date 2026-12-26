@@ -639,6 +639,7 @@ function App() {
                 model,
                 automaticLayout: false,
                 readOnly: false,
+                links: false,
             });
         const targetEditor = visibleEditor ?? temporaryEditor;
 

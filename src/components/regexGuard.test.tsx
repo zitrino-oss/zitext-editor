@@ -33,10 +33,14 @@ vi.hoisted(() => {
     };
 });
 
-const guard = vi.hoisted(() => ({ verdict: 'slow' as 'ok' | 'slow', checks: 0 }));
+const guard = vi.hoisted(() => ({ verdict: 'slow' as 'ok' | 'slow', checks: 0, runs: [] as string[][] }));
 vi.mock('../utils/heavyTasks', () => ({
     regexGuardAvailable: () => true,
-    checkRegexSpeed: async () => { guard.checks++; return guard.verdict; },
+    checkRegexSpeed: async (pattern: string, flags: string, text: string) => {
+        guard.checks++;
+        guard.runs.push([pattern, flags, text]);
+        return guard.verdict;
+    },
 }));
 
 import * as monaco from 'monaco-editor';
@@ -122,5 +126,63 @@ describe('Regular expressions in Find', () => {
         clickButton(host, 'Match Case');
         await settle();
         expect(guard.checks).toBe(2); // one per pattern + case setting
+    });
+});
+
+describe('The speed check runs what the search runs', () => {
+    function renderPreviewBar(text: string) {
+        const body = document.createElement('div');
+        body.textContent = text;
+        const host = document.createElement('div');
+        document.body.append(body, host);
+        const root = createRoot(host);
+        const view = (previewActive: boolean) => (
+            <FindReplaceBar isOpen showReplace={false} onClose={() => {}} getEditor={() => null}
+                getPreviewElement={() => body} previewActive={previewActive} />
+        );
+        act(() => root.render(view(true)));
+        cleanup = () => { act(() => root.unmount()); host.remove(); body.remove(); };
+        const find = host.querySelector<HTMLInputElement>('input.fr-input')!;
+        return { host, body, find, rerender: (active: boolean) => act(() => root.render(view(active))) };
+    }
+
+    it('checks the wrapped Whole Word pattern in the preview before running it', async () => {
+        guard.verdict = 'slow';
+        guard.runs = [];
+        const { host, body, find } = renderPreviewBar('one two one');
+        clickButton(host, 'Regex');
+        clickButton(host, 'Whole Word');
+        type(find, 'o\\w+');
+        await settle();
+        expect(guard.runs[guard.runs.length - 1]).toEqual(['\\b(?:o\\w+)\\b', 'gi', 'one two one']);
+        expect(count(host)).toBe('Too slow');
+        expect(body.querySelector('mark')).toBeNull();
+    });
+
+    it('checks again when the preview shows different text', async () => {
+        guard.verdict = 'ok';
+        const { host, body, find, rerender } = renderPreviewBar('one two one');
+        clickButton(host, 'Regex');
+        type(find, 'o\\w+');
+        await settle();
+        expect(count(host)).toBe('1 of 2');
+
+        guard.verdict = 'slow';
+        body.textContent = 'another document: one';
+        rerender(false);
+        rerender(true);
+        await settle();
+        expect(count(host)).toBe('Too slow');
+        expect(body.querySelector('mark')).toBeNull();
+    });
+
+    it('checks editor searches with Monaco\'s flags and line endings', async () => {
+        guard.verdict = 'ok';
+        guard.runs = [];
+        const { host, find } = renderBar('one\r\ntwo');
+        clickButton(host, 'Regex');
+        type(find, '\\p{L}+');
+        await settle();
+        expect(guard.runs).toEqual([['\\p{L}+', 'gimu', 'one\ntwo']]);
     });
 });

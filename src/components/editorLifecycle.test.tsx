@@ -75,6 +75,8 @@ describe('editor model ownership', () => {
             />,
         );
         expect(fake.editorProps[fake.editorProps.length - 1]?.keepCurrentModel).toBe(true);
+        // Link detection would put text from the document into a trusted hover.
+        expect(fake.editorProps[fake.editorProps.length - 1]?.options).toMatchObject({ links: false });
     });
 
     it('closing a tab waits until no editor shows its model before disposing it', () => {

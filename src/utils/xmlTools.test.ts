@@ -61,3 +61,21 @@ describe('formatXml keeps the document as written', () => {
             .toBe('<?xml version="1.0"?>\n<!-- header -->\n<root>\n  <a/>\n</root>');
     });
 });
+
+describe('formatXml finds the real DOCTYPE', () => {
+    const dtd = '<!DOCTYPE r [<!ENTITY co "Acme"><!ELEMENT r ANY>]><r><a/></r>';
+
+    it.each([
+        ['a comment', '<!-- <!DOCTYPE x> -->'],
+        ['a processing instruction', '<?note <!DOCTYPE x> ?>'],
+        ['a declaration and comments', '\uFEFF<?xml version="1.0"?>\n<!-- a -->\n<!-- <!DOCTYPE x> -->\n'],
+    ])('keeps the internal subset after %s that mentions one', (_name, before) => {
+        expect(() => formatXml(before + dtd)).toThrow(/internal DTD subset.*left unchanged/i);
+    });
+
+    it('ignores "<!DOCTYPE" that is only text', () => {
+        const source = '<!-- <!DOCTYPE x [ --><!DOCTYPE r SYSTEM "r.dtd"><r><![CDATA[<!DOCTYPE y [ ]>]]></r>';
+        expect(formatXml(source)).toContain('<!DOCTYPE r SYSTEM "r.dtd">');
+        expect(formatXml('<r><![CDATA[<!DOCTYPE y []>]]></r>')).toContain('<![CDATA[<!DOCTYPE y []>]]>');
+    });
+});

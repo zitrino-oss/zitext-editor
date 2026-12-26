@@ -71,6 +71,9 @@ export function ScratchpadView({ visible, editorTheme, fontFamily, fontSize, wor
                     fontSize: latest.current.fontSize,
                     wordWrap: latest.current.wordWrap ? 'on' : 'off',
                     scrollBeyondLastLine: false,
+                    // A link's hover is trusted markdown built from the text, so crafted
+                    // text could put a clickable command in it.
+                    links: false,
                 });
                 addClipboardActions(instance);
                 leaveFindAndGoToLineToApp(instance);

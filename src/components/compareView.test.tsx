@@ -135,6 +135,13 @@ const buttonNamed = (host: HTMLElement, text: string) => [...host.querySelectorA
 const tabModel = (id: string) => fake.registry.get(`inmemory://tab/${id}`)!;
 
 describe('File Compare', () => {
+    it('turns link detection off on both sides', async () => {
+        setup(tab('a', 'one'), tab('b', 'two'));
+        await settle();
+        const editors = fake.editors as unknown as { options: { links?: boolean } }[];
+        expect(editors.map(e => e.options.links)).toEqual([false, false]);
+    });
+
     it('compares the current text of a tab reloaded while no editor showed it', async () => {
         // The tab's model is kept from before the reload (Markdown preview).
         const kept = fake.monaco.editor.createModel('old\ntext', 'markdown', { value: 'inmemory://tab/a' });

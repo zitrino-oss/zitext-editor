@@ -8,25 +8,48 @@ import { parseDocument, visit, type Document } from 'yaml';
 const MAX_FORMAT_INPUT_CHARS = 20_000_000; // ~20M characters
 const XML_NAMESPACE = 'http://www.w3.org/XML/1998/namespace';
 
-function hasInternalDtdSubset(text: string): boolean {
-    const start = text.search(/<!DOCTYPE\b/i);
-    if (start < 0) return false;
-    let quote: '"' | "'" | null = null;
-    for (let index = start + 9; index < text.length; index += 1) {
+/** Index just after the comment or processing instruction at `index`, or `index` if there is none. */
+function skipCommentOrInstruction(text: string, index: number): number {
+    const close = text.startsWith('<!--', index) ? '-->' : text.startsWith('<?', index) ? '?>' : null;
+    if (!close) return index;
+    const end = text.indexOf(close, index + 2);
+    return end < 0 ? text.length : end + close.length;
+}
+
+/**
+ * The DOCTYPE declaration, with its internal subset as written (null if it has
+ * none). Only the prolog is searched, past comments and processing
+ * instructions: "<!DOCTYPE" inside those, or inside the document (CDATA), is
+ * not the declaration.
+ */
+function findDoctype(text: string): { internalSubset: string | null } | null {
+    let index = 0;
+    for (;;) {
+        while (/\s/.test(text.charAt(index))) index += 1;
+        const next = skipCommentOrInstruction(text, index);
+        if (next === index) break;
+        index = next;
+    }
+    if (!/^<!DOCTYPE\b/i.test(text.slice(index, index + 10))) return null;
+
+    let quote = '';
+    let subsetStart = -1;
+    for (index += 9; index < text.length; index += 1) {
         const character = text[index];
         if (quote) {
-            if (character === quote) quote = null;
-            continue;
-        }
-        if (character === '"' || character === "'") {
+            if (character === quote) quote = '';
+        } else if (character === '"' || character === "'") {
             quote = character;
-        } else if (character === '[') {
-            return true;
-        } else if (character === '>') {
-            return false;
+        } else if (subsetStart < 0) {
+            if (character === '[') subsetStart = index + 1;
+            else if (character === '>') break;
+        } else if (character === ']') {
+            return { internalSubset: text.slice(subsetStart, index) };
+        } else {
+            index = Math.max(index, skipCommentOrInstruction(text, index) - 1);
         }
     }
-    return false;
+    return { internalSubset: subsetStart < 0 ? null : text.slice(subsetStart) };
 }
 
 function preservesXmlSpace(element: Element): boolean {
@@ -118,11 +141,18 @@ export function formatXml(text: string, indent: number = 2): string {
         throw new Error('XML input is too large to format.');
     }
     try {
-        if (hasInternalDtdSubset(text)) {
+        const internalSubset = findDoctype(text)?.internalSubset ?? null;
+        if (internalSubset !== null) {
             throw new Error('XML documents with an internal DTD subset are left unchanged because browser serialization cannot preserve that subset safely');
         }
         const declaration = /^\uFEFF?\s*(<\?xml(?=\s|\?>)[\s\S]*?\?>)/i.exec(text)?.[1];
-        const originalSignature = JSON.stringify(xmlSemanticSignature(parseXmlDocument(text)));
+        const originalDocument = parseXmlDocument(text);
+        // The parsed tree doesn't expose the DTD, so it is read from the text.
+        // If the parser saw a DOCTYPE that reading missed, stop here.
+        if (originalDocument.doctype && !findDoctype(text)) {
+            throw new Error('The DOCTYPE could not be read, so the document was left unchanged');
+        }
+        const originalSignature = JSON.stringify([internalSubset, xmlSemanticSignature(originalDocument)]);
         // Entity and character references (&quot;, &#169;, &#xA9; ...) are
         // kept as written: the serializer would otherwise turn them into the
         // characters they stand for. Their "&" travels through the round trip
@@ -175,7 +205,10 @@ export function formatXml(text: string, indent: number = 2): string {
             .join('\n');
         const restored = protect ? serialized.split(REFERENCE_MARK).join('&') : serialized;
         const output = declaration ? `${declaration}\n${restored}` : restored;
-        const outputSignature = JSON.stringify(xmlSemanticSignature(parseXmlDocument(output)));
+        const outputSignature = JSON.stringify([
+            findDoctype(output)?.internalSubset ?? null,
+            xmlSemanticSignature(parseXmlDocument(output)),
+        ]);
         if (outputSignature !== originalSignature) {
             throw new Error('Formatter round-trip changed the XML document semantics');
         }

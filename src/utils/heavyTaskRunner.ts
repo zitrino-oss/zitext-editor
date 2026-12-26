@@ -6,12 +6,15 @@
 import { formatJson, minifyJson, sortJsonKeys } from './jsonTools';
 import { formatYaml } from './xmlYamlTools';
 import { computeDiff, type DiffOptions } from './textDiff';
+import { renderMarkdown } from './markdownRender';
 
 export type HeavyTask =
     | { kind: 'formatJson'; text: string; indent: number }
     | { kind: 'minifyJson'; text: string }
     | { kind: 'sortJsonKeys'; text: string; indent: number }
     | { kind: 'formatYaml'; text: string; indent: number }
+    /** Markdown preview HTML, not yet sanitized. */
+    | { kind: 'markdown'; text: string }
     /** Runs a regular expression over the text once, to see that it finishes. */
     | { kind: 'regexRun'; pattern: string; flags: string; text: string; allMatches?: boolean }
     /** Compares two documents' lines; the result is the DiffResult as JSON. */
@@ -26,6 +29,7 @@ export function runHeavyTask(task: HeavyTask): string {
         case 'minifyJson': return minifyJson(task.text);
         case 'sortJsonKeys': return sortJsonKeys(task.text, task.indent);
         case 'formatYaml': return formatYaml(task.text, task.indent);
+        case 'markdown': return renderMarkdown(task.text);
         case 'regexRun': {
             const regex = new RegExp(task.pattern, task.flags.includes('g') ? task.flags : `${task.flags}g`);
             let count = 0;

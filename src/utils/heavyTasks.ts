@@ -29,6 +29,8 @@ export async function runHeavyTaskOffThread(task: HeavyTask, timeoutMs?: number,
         return runHeavyTask(task);
     }
     const { default: HeavyWorker } = await import('../workers/heavyTasks.worker?worker');
+    // Aborted while the worker's code loaded: the listener below would miss it.
+    if (signal?.aborted) throw new HeavyTaskAborted();
     const worker: Worker = new HeavyWorker();
     return new Promise<string>((resolve, reject) => {
         const timer = timeoutMs === undefined ? undefined : window.setTimeout(() => {
