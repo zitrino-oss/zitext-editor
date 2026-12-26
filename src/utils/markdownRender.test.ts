@@ -3,6 +3,7 @@
  * The preview refuses HTML that would freeze the window while it is sanitized
  * and displayed, and the window builds exactly the elements that were counted.
  */
+import { Tokenizer } from 'parse5';
 import { describe, expect, it } from 'vitest';
 import { MAX_PREVIEW_INPUT_CHARS, renderMarkdown } from './markdownRender';
 import { PREVIEW_TOO_COMPLEX } from './previewLimits';
@@ -76,8 +77,17 @@ const disguised: [string, (rest: string) => string][] = [
 ];
 
 describe('the HTML for the window', () => {
-    /** Start tags as they are written: nothing else in the result looks like one. */
-    const tagsIn = (html: string) => html.match(/<[a-z][a-z0-9]*(?: [^ >]+="[^"]*")*>/g)?.length ?? 0;
+    /** Start tags as they are written, before any tree is built from them. */
+    const tagsIn = (html: string) => {
+        let count = 0;
+        const skip = () => {};
+        new Tokenizer({ sourceCodeLocationInfo: false }, {
+            onStartTag: () => { count += 1; },
+            onEndTag: skip, onComment: skip, onDoctype: skip, onEof: skip,
+            onCharacter: skip, onNullCharacter: skip, onWhitespaceCharacter: skip,
+        }).write(html, true);
+        return count;
+    };
     const parsed = (html: string) => new DOMParser().parseFromString(html, 'text/html').body.querySelectorAll('*').length;
     const displayed = (html: string) => {
         const div = document.createElement('div');
