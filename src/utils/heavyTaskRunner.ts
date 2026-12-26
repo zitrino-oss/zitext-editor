@@ -15,13 +15,11 @@ export type HeavyTask =
     | { kind: 'formatYaml'; text: string; indent: number }
     /** Markdown preview HTML, not yet sanitized. */
     | { kind: 'markdown'; text: string }
-    /** Runs a regular expression over the text once, to see that it finishes. */
-    | { kind: 'regexRun'; pattern: string; flags: string; text: string; allMatches?: boolean }
+    /** Finds every match of a regular expression once, to see that it finishes.
+     *  `byLine` runs it on each line by itself. */
+    | { kind: 'regexRun'; pattern: string; flags: string; text: string; byLine?: boolean }
     /** Compares two documents' lines; the result is the DiffResult as JSON. */
     | { kind: 'diff'; left: string[]; right: string[]; options: DiffOptions };
-
-/** Stops a regex run after this many matches; enough to know it completes. */
-const MAX_REGEX_MATCHES = 20_000;
 
 export function runHeavyTask(task: HeavyTask): string {
     switch (task.kind) {
@@ -33,12 +31,15 @@ export function runHeavyTask(task: HeavyTask): string {
         case 'regexRun': {
             const regex = new RegExp(task.pattern, task.flags.includes('g') ? task.flags : `${task.flags}g`);
             let count = 0;
-            // allMatches: the whole text, as a mark runs it (the caller's
-            // time limit bounds the run instead).
-            const limit = task.allMatches ? Infinity : MAX_REGEX_MATCHES;
-            for (let match = regex.exec(task.text); match && count < limit; match = regex.exec(task.text)) {
-                count++;
-                if (match[0] === '') regex.lastIndex++; // empty match: move on
+            // Every match, however many there are: the slow part of a document
+            // can come after any number of quick ones. The caller's time limit
+            // bounds the run.
+            for (const text of task.byLine ? task.text.split('\n') : [task.text]) {
+                regex.lastIndex = 0;
+                for (let match = regex.exec(text); match; match = regex.exec(text)) {
+                    count++;
+                    if (match[0] === '') regex.lastIndex++; // empty match: move on
+                }
             }
             return String(count);
         }

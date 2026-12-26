@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
- * A tab keeps its editor model while it shows the Markdown preview. When the
- * tab's text changes in that time (Reload, Revert), the model must catch up
- * before the editor is used again: it used to show the old text, and the next
- * edit and save put that old text back over the newer file.
+ * A tab keeps its editor model while it shows the Markdown preview or is in the
+ * background. When the tab's text changes in that time (Reload, Revert), the
+ * model must catch up before the editor is used again: it used to show the old
+ * text, and the next edit and save put that old text back over the newer file.
  *
  * Runs the real EditorPanel, editor wrapper and Monaco.
  */
@@ -42,11 +42,14 @@ vi.hoisted(() => {
 });
 
 vi.mock('../monaco-config', async () => ({ default: await import('monaco-editor') }));
+vi.mock('./LazyMarkdownPreview', () => ({ LazyMarkdownPreview: () => <p>preview</p> }));
 
 import { loader } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import { EditorPanel } from './EditorPanel';
+import { SplitView } from './SplitView';
 import { modelUriForTab, syncKeptModel } from '../utils/editorModels';
+import type { Settings, Tab } from '../types';
 
 loader.config({ monaco });
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -155,6 +158,103 @@ describe('returning to the editor from the Markdown preview', () => {
         // The second pane mounts with the text from before that edit.
         await second.show('text');
         expect(first.model().getValue()).toBe('new text');
+    });
+});
+
+describe('returning to a tab whose text changed in the background', () => {
+    it('shows the new text even when the tab left behind has the same text', async () => {
+        const { show, onChange, model, type } = pane();
+        await show('b, old', { tabId: 'b' });
+        await show('same', { tabId: 'a' });
+        onChange.mockClear();
+        await show('same', { tabId: 'b' });
+
+        expect(model().uri.toString()).toBe(modelUriForTab('b'));
+        expect(model().getValue()).toBe('same');
+        expect(onChange).not.toHaveBeenCalled(); // catching up is not an edit
+        type('X');
+        expect(onChange).toHaveBeenLastCalledWith('Xsame');
+    });
+
+    it('updates a read-only document too', async () => {
+        const { show, onChange, model } = pane();
+        await show('b, old', { tabId: 'b', readOnly: true });
+        await show('same', { tabId: 'a' });
+        await show('same', { tabId: 'b', readOnly: true });
+        expect(model().getValue()).toBe('same');
+        expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('keeps the undo history of a tab that did not change', async () => {
+        const { show, model, type } = pane();
+        await show('b', { tabId: 'b' });
+        type('X');
+        const version = model().getVersionId();
+        await show('Xb', { tabId: 'a' });
+        await show('Xb', { tabId: 'b' });
+        expect(model().getVersionId()).toBe(version);
+        await act(async () => { await model().undo(); });
+        expect(model().getValue()).toBe('b');
+    });
+
+    it('never takes back text typed in another pane showing that tab', async () => {
+        const first = pane();
+        const second = pane();
+        await first.show('text', { tabId: 'b' });
+        await second.show('text', { tabId: 'a' });
+        first.type('new ');
+        // The second pane switches with the text from before that edit.
+        await second.show('text', { tabId: 'b' });
+        expect(first.model().getValue()).toBe('new text');
+    });
+});
+
+describe('one tab in both panes of the split view', () => {
+    const settings = {
+        editorTheme: 'vs', fontSize: 14, fontFamily: 'monospace', wordWrap: false, showMinimap: false,
+        enableColumnSelection: false, tabSize: 4, insertSpaces: true, keybindings: {},
+    } as unknown as Settings;
+
+    it('shows text reloaded during the preview in both, and typing keeps it', async () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const root = createRoot(host);
+        roots.push(root);
+        const views: Record<string, monaco.editor.IStandaloneCodeEditor | null> = {};
+        const onLeftChange = vi.fn();
+        const onRightChange = vi.fn();
+        const show = async (content: string, isPreview: boolean) => {
+            const tab = {
+                id: 't1', path: '/notes.md', title: 'notes.md', content, isPreview, language: 'markdown',
+                cursorLine: 1, cursorColumn: 1, scrollTop: 0, scrollLeft: 0, isReadOnly: false,
+            } as Tab;
+            await act(async () => {
+                root.render(
+                    <SplitView
+                        leftTab={tab} rightTab={tab} settings={settings}
+                        onLeftChange={onLeftChange} onRightChange={onRightChange}
+                        onLeftCursorChange={() => {}} onRightCursorChange={() => {}}
+                        onLeftScrollChange={() => {}} onRightScrollChange={() => {}}
+                        onLeftEditorReady={ready => { views.left = ready; }}
+                        onRightEditorReady={ready => { views.right = ready; }}
+                    />
+                );
+            });
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+        };
+
+        await show('# old', false);
+        await show('# old', true);
+        await show('# new from disk', true);
+        await show('# new from disk', false);
+
+        expect(views.left!.getValue()).toBe('# new from disk');
+        expect(views.right!.getValue()).toBe('# new from disk');
+        expect(onLeftChange).not.toHaveBeenCalled(); // a reload is not an edit
+        expect(onRightChange).not.toHaveBeenCalled();
+        act(() => { views.left!.executeEdits('test', [{ range: new monaco.Range(1, 1, 1, 1), text: 'X' }]); });
+        expect(onLeftChange).toHaveBeenLastCalledWith('X# new from disk');
+        expect(onRightChange).toHaveBeenLastCalledWith('X# new from disk');
     });
 });
 

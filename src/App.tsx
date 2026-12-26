@@ -77,7 +77,7 @@ async function scratchpadReadyToQuit(): Promise<boolean> {
 }
 import type { PromptRequest } from './components/InputPrompt';
 import type { AppearancePreview } from './components/SettingsModal';
-import { checkRegexSpeed } from './utils/heavyTasks';
+import { checkEditorRegex } from './utils/editorRegex';
 
 // Loaded on first use; it stays mounted (hidden) afterwards.
 const FindInFiles = lazy(() => import('./components/FindInFiles').then(module => ({ default: module.FindInFiles })));
@@ -1220,7 +1220,7 @@ function App() {
         const problem = markProblem(query);
         if (problem) return problem;
         if (query.regex) {
-            if (await checkRegexSpeed(query.text, query.caseSensitive ? 'gmu' : 'gimu', model.getValue()) === 'slow') {
+            if (await checkEditorRegex(model, query.text, query.caseSensitive) === 'slow') {
                 return 'That regular expression takes too long on this document. Try a simpler pattern.';
             }
         }

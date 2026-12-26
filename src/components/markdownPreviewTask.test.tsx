@@ -20,7 +20,10 @@ vi.mock('../utils/heavyTasks', () => ({
         }),
 }));
 
+import DOMPurify from 'dompurify';
+import { marked } from 'marked';
 import { HeavyTaskTimeout } from '../utils/heavyTasks';
+import { HIDDEN_TAGS, SHOWN_TAGS, toPreviewHtml } from '../utils/previewHtml';
 import { MarkdownPreview } from './MarkdownPreview';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -107,5 +110,53 @@ describe('MarkdownPreview parsing', () => {
         const view = setup('one');
         view.unmount();
         expect(fake.tasks[0].signal.aborted).toBe(true);
+    });
+});
+
+describe('MarkdownPreview and the parser in the background task', () => {
+    const body = (view: ReturnType<typeof setup>) => view.host.querySelector('.markdown-body')!;
+
+    it('agree on the tags that are shown, unwrapped and removed', async () => {
+        const sanitize = vi.spyOn(DOMPurify, 'sanitize');
+        const view = setup('one');
+        await view.finish(0, '<p>one</p>');
+        const options = sanitize.mock.calls[0][1]!;
+        sanitize.mockRestore();
+        expect([...SHOWN_TAGS].sort()).toEqual([...options.ALLOWED_TAGS as string[]].sort());
+
+        const unwrapped = ['section', 'button', 'select', 'textarea', 'form', 'font', 'nobr', 'object', 'ruby', 'x-y', 'center'];
+        // The parser itself ignores these two where text is allowed.
+        const removed = [...HIDDEN_TAGS].filter(tag => tag !== 'head' && tag !== 'colgroup');
+        for (const tag of [...removed, ...unwrapped]) {
+            const html = `a<${tag}>b</${tag === 'plaintext' ? 'x' : tag}>`;
+            expect([tag, toPreviewHtml(html)]).toEqual([tag, unwrapped.includes(tag) ? 'ab' : 'a']);
+            expect([tag, DOMPurify.sanitize(html, options)]).toEqual([tag, unwrapped.includes(tag) ? 'ab' : 'a']);
+        }
+    });
+
+    it('show an ordinary document the same as without that parser', async () => {
+        const html = marked.parse([
+            '# Title', 'Text with **bold**, *italic*, `code <b>`, [a link](a.md "title") and ![an image](a.png).',
+            '- one\n- two\n    1. three\n\n        more\n- [x] done', '> quote\n> > nested', '```js\n\nconst a = 1 < 2;\n```', '| a | b |\n|:-|-:|\n| 1 | 2 &amp; 3 |',
+            '<details open><summary>More</summary>\n\ntext\n\n</details>', '<p align="center"><img src="a.png" width="20"><br>centred</p>', '<pre>\n\nraw\n</pre>',
+            'a<sup>2</sup> <kbd>Ctrl</kbd> <!-- hidden --> <span title="x">y</span>', '<p>left open', '<section><h2>In a section</h2></section>', '***',
+        ].join('\n\n'), { async: false });
+        const direct = setup('direct');
+        await direct.finish(0, html);
+        const expected = body(direct).innerHTML;
+        expect(expected).toContain('<h2>In a section</h2>');
+        direct.unmount();
+        const view = setup('parsed');
+        await view.finish(1, toPreviewHtml(html));
+        expect(body(view).innerHTML).toBe(expected);
+    });
+
+    it('build the same elements, however the document was written', async () => {
+        const html = toPreviewHtml(`<div><svg><p><title><!--</title><p>${'<b title=x>'.repeat(3)}<button>${'<p>x</p>'.repeat(50)}<br title="-->">`);
+        const written = html.match(/<[a-z]/g)!.length;
+        expect(written).toBeGreaterThan(150);
+        const view = setup('one');
+        await view.finish(0, html);
+        expect(body(view).querySelectorAll('*').length).toBe(written);
     });
 });

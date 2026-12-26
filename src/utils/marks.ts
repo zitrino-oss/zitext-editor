@@ -8,7 +8,8 @@
  * it (both split panes, File Compare) and end with the document.
  */
 import type { editor, IDisposable, IRange } from 'monaco-editor';
-import { checkRegexSpeed, regexGuardAvailable } from './heavyTasks';
+import { checkEditorRegex } from './editorRegex';
+import { regexGuardAvailable } from './heavyTasks';
 
 export const MARK_STYLE_COUNT = 6;
 /** Occurrences highlighted per mark, from the top (bounded for huge files).
@@ -121,11 +122,12 @@ export async function refresh(model: editor.ITextModel): Promise<void> {
     const generation = ++entry.generation;
     const regexMarks = entry.marks.filter(mark => mark.regex && !mark.off);
     if (regexMarks.length > 0 && regexGuardAvailable()) {
-        const text = model.getValue();
+        const version = model.getVersionId();
         for (const mark of regexMarks) {
-            // Over the whole text: Next/Previous Marked search all of it.
-            const speed = await checkRegexSpeed(mark.text, mark.caseSensitive ? 'gmu' : 'gimu', text, REGEX_MARK_LIMIT_MS, true);
+            const speed = await checkEditorRegex(model, mark.text, mark.caseSensitive, { timeLimitMs: REGEX_MARK_LIMIT_MS });
             if (generation !== entry.generation || model.isDisposed()) return; // a newer refresh runs
+            // The text changed meanwhile, so nothing is known about the new one.
+            if (model.getVersionId() !== version) return refresh(model);
             if (speed === 'slow') {
                 mark.off = true;
                 problemListeners.forEach(listener => listener(`The mark /${mark.text}/ was turned off: it takes too long on this document.`));

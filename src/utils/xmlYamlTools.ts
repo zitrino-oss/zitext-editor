@@ -63,6 +63,27 @@ function preservesXmlSpace(element: Element): boolean {
     return false;
 }
 
+/**
+ * XML's own white space. `trim()` also removes characters that are ordinary
+ * content in XML, such as the no-break space.
+ */
+const XML_BLANK = /^[ \t\r\n]*$/;
+
+/**
+ * Whether the text in an element is content, so that its white space must stay
+ * as written. White space alone is layout when it stands between other nodes,
+ * but it is the element's value when there is nothing else in it.
+ */
+function hasTextContent(element: Element): boolean {
+    if (preservesXmlSpace(element)) return true;
+    const children = Array.from(element.childNodes);
+    const onlyText = children.every(child => child.nodeType === Node.TEXT_NODE);
+    return children.some(child =>
+        child.nodeType === Node.CDATA_SECTION_NODE
+        || (child.nodeType === Node.TEXT_NODE && (onlyText || !XML_BLANK.test(child.nodeValue ?? '')))
+    );
+}
+
 function parseXmlDocument(text: string): XMLDocument {
     const parser = new DOMParser();
     const documentNode = parser.parseFromString(text, 'application/xml');
@@ -76,14 +97,14 @@ function parseXmlDocument(text: string): XMLDocument {
 /**
  * Produce a semantic signature for round-trip verification. Formatting-only
  * whitespace inside element-only content is ignored, while every text node in
- * mixed content, CDATA, comments, processing instructions, namespaces, and
- * attributes remains significant.
+ * mixed content, white space that is an element's whole value, CDATA, comments,
+ * processing instructions, namespaces, and attributes remain significant.
  */
 function xmlSemanticSignature(node: Node): unknown {
     switch (node.nodeType) {
         case Node.DOCUMENT_NODE:
             return ['document', ...Array.from(node.childNodes)
-                .filter(child => child.nodeType !== Node.TEXT_NODE || Boolean(child.nodeValue?.trim()))
+                .filter(child => child.nodeType !== Node.TEXT_NODE || !XML_BLANK.test(child.nodeValue ?? ''))
                 .map(xmlSemanticSignature)];
         case Node.DOCUMENT_TYPE_NODE: {
             const doctype = node as DocumentType;
@@ -91,11 +112,7 @@ function xmlSemanticSignature(node: Node): unknown {
         }
         case Node.ELEMENT_NODE: {
             const element = node as Element;
-            const children = Array.from(element.childNodes);
-            const hasMixedContent = preservesXmlSpace(element) || children.some(child =>
-                child.nodeType === Node.CDATA_SECTION_NODE
-                || (child.nodeType === Node.TEXT_NODE && Boolean(child.nodeValue?.trim()))
-            );
+            const keepsText = hasTextContent(element);
             const attributes = Array.from(element.attributes)
                 .map(attribute => [
                     attribute.namespaceURI ?? '',
@@ -103,10 +120,8 @@ function xmlSemanticSignature(node: Node): unknown {
                     attribute.value,
                 ])
                 .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-            const semanticChildren = children
-                .filter(child => hasMixedContent
-                    || child.nodeType !== Node.TEXT_NODE
-                    || Boolean(child.nodeValue?.trim()))
+            const semanticChildren = Array.from(element.childNodes)
+                .filter(child => keepsText || child.nodeType !== Node.TEXT_NODE)
                 .map(xmlSemanticSignature);
             return [
                 'element',
@@ -162,27 +177,21 @@ export function formatXml(text: string, indent: number = 2): string {
 
         const indentText = ' '.repeat(Math.max(1, indent));
         const formatElement = (element: Element, depth: number): void => {
-            const children = Array.from(element.childNodes);
-            const hasMixedContent = preservesXmlSpace(element) || children.some(node =>
-                node.nodeType === Node.CDATA_SECTION_NODE
-                || (node.nodeType === Node.TEXT_NODE && (node.nodeValue ?? '').trim().length > 0)
-            );
+            const keepsText = hasTextContent(element);
 
-            for (const child of children) {
+            for (const child of Array.from(element.childNodes)) {
                 if (child.nodeType === Node.ELEMENT_NODE) {
                     formatElement(child as Element, depth + 1);
                 }
             }
 
-            // Adding indentation inside mixed content changes text semantics.
+            // Adding indentation next to text content changes text semantics.
             // Leave those nodes byte-for-byte as parsed and only pretty-print
-            // elements whose children are markup/whitespace only.
-            if (hasMixedContent) return;
+            // elements that hold markup with white space between it.
+            if (keepsText) return;
 
             for (const child of Array.from(element.childNodes)) {
-                if (child.nodeType === Node.TEXT_NODE && !(child.nodeValue ?? '').trim()) {
-                    element.removeChild(child);
-                }
+                if (child.nodeType === Node.TEXT_NODE) element.removeChild(child);
             }
 
             const structuralChildren = Array.from(element.childNodes);

@@ -9,6 +9,7 @@ import {
 import { readToken } from '../utils/theme';
 import { expandReplacement } from '../utils/replacePattern';
 import { isImeComposing } from '../utils/shortcuts';
+import { checkEditorRegex } from '../utils/editorRegex';
 import { checkRegexSpeed, regexGuardAvailable } from '../utils/heavyTasks';
 import { addMark, markProblem, setLastFindQuery } from '../utils/marks';
 
@@ -38,11 +39,18 @@ interface MatchState {
 // identifiers). Matches Find in Files, which also treats "_" as a word char.
 const WORD_SEPARATORS = '`~!@#$%^&*()-=+[{]}\\|;:\'",.<>/?';
 
-// The flags Monaco searches with. "u" changes what a pattern means (\p{L}), so
-// the speed check must use it too.
-const editorRegexFlags = (matchCase: boolean) => (matchCase ? 'gmu' : 'gimu');
-// Monaco matches line by line, without the "\r" of a CRLF document.
-const searchedText = (model: editor.ITextModel) => model.getValue(editor.EndOfLinePreference.LF);
+type RegexVerdict = 'checking' | 'ok' | 'slow';
+
+/** Verdicts for one text only; `abort` stops the checks still running on it. */
+const noRegexChecks = () => ({ scope: '', verdicts: new Map<string, RegexVerdict>(), abort: new AbortController() });
+
+/** A search that waits for its pattern's check. */
+interface WaitingSearch {
+    key: string;
+    resetIndex: boolean;
+    moveSelection: boolean;
+    fromOffset?: number;
+}
 
 export function FindReplaceBar({
     isOpen,
@@ -128,9 +136,15 @@ export function FindReplaceBar({
     }, []);
 
     // Regular expressions are first run once in a background worker with a
-    // time limit: a pattern such as (a+)+$ can otherwise freeze
-    // the whole window. Verdicts are kept per pattern and document.
-    const regexVerdicts = useRef(new Map<string, 'checking' | 'ok' | 'slow'>());
+    // time limit: a pattern such as (a+)+$ can otherwise freeze the whole
+    // window. A verdict says nothing about other text, not even about this
+    // document after an edit.
+    const regexChecks = useRef(noRegexChecks());
+    const waitingSearch = useRef<WaitingSearch | null>(null);
+    // Replace presses made while a check runs. Every replacement changes the
+    // text, so quick presses would otherwise be lost.
+    const queuedReplaces = useRef<('one' | 'all')[]>([]);
+    const replacingRef = useRef(false);
     // Every previewed document shares one body element, so its verdicts are
     // kept only while the text stays the same.
     const previewScopeRef = useRef({ text: '', version: 0 });
@@ -158,59 +172,91 @@ export function FindReplaceBar({
         // expression must be known to be fast first (the search's own check
         // may still be running).
         if (useRegex && regexGuardAvailable()
-            && await checkRegexSpeed(search, editorRegexFlags(matchCase), searchedText(model)) === 'slow') {
+            && await checkEditorRegex(model, search, matchCase) === 'slow') {
             setRegexTooSlow(true);
             return;
         }
         if (!model.isDisposed()) await addMark(model, query);
     };
-    const doSearchRef = useRef<(resetIndex?: boolean, moveSelection?: boolean) => void>(() => {});
+    const doSearchRef = useRef<(resetIndex?: boolean, moveSelection?: boolean, fromOffset?: number) => void>(() => {});
+    const replaceRef = useRef<Record<'one' | 'all', () => void>>({ one: () => {}, all: () => {} });
     /**
-     * True when the search may run on `scope` now; otherwise starts the check.
-     * `pattern` and `flags` are exactly what the search will execute.
+     * Whether the search may run now; starts the check when there is none.
+     * `scope` names the exact text, and `check` runs the pattern on it.
      */
-    const regexReady = useCallback((
-        scope: string, pattern: string, flags: string, getText: () => string, allMatches = false,
-    ): boolean => {
+    const regexVerdict = useCallback((
+        scope: string, pattern: string, check: (signal: AbortSignal) => Promise<'ok' | 'slow'>,
+    ): { verdict: RegexVerdict; key: string } => {
         if (!useRegex || !search || !regexGuardAvailable()) {
             setRegexTooSlow(false);
-            return true;
+            return { verdict: 'ok', key: '' };
         }
-        const key = `${scope}\u0000${flags}\u0000${pattern}`;
-        const verdict = regexVerdicts.current.get(key);
-        setRegexTooSlow(verdict === 'slow');
-        if (verdict === 'ok') return true;
-        if (verdict === undefined) {
-            regexVerdicts.current.set(key, 'checking');
-            void checkRegexSpeed(pattern, flags, getText(), undefined, allMatches).then(result => {
-                regexVerdicts.current.set(key, result);
-                doSearchRef.current(true, true);
+        if (regexChecks.current.scope !== scope) {
+            regexChecks.current.abort.abort();
+            regexChecks.current = { ...noRegexChecks(), scope };
+        }
+        const { verdicts, abort } = regexChecks.current;
+        const key = `${scope}\u0000${pattern}`;
+        const known = verdicts.get(key);
+        if (known === undefined) {
+            verdicts.set(key, 'checking');
+            void check(abort.signal).then(result => {
+                if (abort.signal.aborted) return; // the text is another one now
+                verdicts.set(key, result);
+                const waiting = waitingSearch.current;
+                if (waiting?.key !== key) return; // another pattern is searched now
+                waitingSearch.current = null;
+                const [next, ...later] = result === 'ok' ? queuedReplaces.current : [];
+                doSearchRef.current(waiting.resetIndex, waiting.moveSelection, waiting.fromOffset);
+                queuedReplaces.current = later;
+                if (next) replaceRef.current[next]();
             });
         }
-        return false;
+        // While a check runs the bar keeps showing what it showed before.
+        if (known === 'ok' || known === 'slow') setRegexTooSlow(known === 'slow');
+        return { verdict: known ?? 'checking', key };
     }, [useRegex, search]);
+    useEffect(() => () => {
+        regexChecks.current.abort.abort();
+        regexChecks.current = noRegexChecks();
+    }, []);
 
-    const editorSearchReady = useCallback((model: editor.ITextModel) => regexReady(
-        model.uri.toString(), search, editorRegexFlags(matchCase), () => searchedText(model),
-    ), [regexReady, search, matchCase]);
+    const editorVerdict = useCallback((model: editor.ITextModel) => regexVerdict(
+        `${model.id} ${model.getVersionId()}`, `${matchCase} ${search}`,
+        signal => checkEditorRegex(model, search, matchCase, { signal }),
+    ), [regexVerdict, search, matchCase]);
 
-    const previewSearchReady = useCallback((root: HTMLElement) => {
+    const previewVerdict = useCallback((root: HTMLElement) => {
         // Whole Word and literal searches run a different pattern from what was typed.
         const regex = buildPreviewRegex(search, { matchCase, wholeWord, useRegex });
         if (!regex) { // nothing to run: empty or invalid
             setRegexTooSlow(false);
-            return true;
+            return { verdict: 'ok' as const, key: '' };
         }
         const text = root.textContent ?? '';
         const scope = previewScopeRef.current;
         if (text !== scope.text) previewScopeRef.current = { text, version: scope.version + 1 };
-        return regexReady(`preview ${previewScopeRef.current.version}`, regex.source, regex.flags, () => text, true);
-    }, [regexReady, search, matchCase, wholeWord, useRegex]);
+        return regexVerdict(`preview ${previewScopeRef.current.version}`, `${regex.flags} ${regex.source}`,
+            signal => checkRegexSpeed(regex.source, regex.flags, text, { signal }));
+    }, [regexVerdict, search, matchCase, wholeWord, useRegex]);
 
     // Core search function
     // `moveSelection` false only refreshes counts and highlights (used when the
     // document changes underneath an open bar, so typing is never interrupted).
-    const doSearch = useCallback((resetIndex = false, moveSelection = true) => {
+    // `fromOffset` makes the first match at or after it the current one.
+    const doSearch = useCallback((resetIndex = false, moveSelection = true, fromOffset?: number) => {
+        /** Runs this search again once its pattern is checked. */
+        const waitFor = (key: string) => {
+            if (resetIndex) setRegexTooSlow(false); // a new query, not a refresh
+            const earlier = resetIndex ? null : waitingSearch.current;
+            waitingSearch.current = {
+                key,
+                resetIndex: resetIndex || !!earlier?.resetIndex,
+                moveSelection: moveSelection || !!earlier?.moveSelection,
+                fromOffset: fromOffset ?? earlier?.fromOffset,
+            };
+        };
+        if (resetIndex) queuedReplaces.current = [];
         const ed = getEditor();
         // Monaco is unmounted while previewing, so fall back to the rendered DOM
         // rather than bailing out and reporting a false "0 of 0". A disposed
@@ -230,7 +276,10 @@ export function FindReplaceBar({
             // Suspend the re-render observer: the wrapping below is our own
             // mutation and must not retrigger the search.
             suspendObserverRef.current = true;
-            const marks = search && previewSearchReady(previewRoot)
+            const { verdict, key } = previewVerdict(previewRoot);
+            if (verdict === 'checking') waitFor(key);
+            else waitingSearch.current = null;
+            const marks = search && verdict === 'ok'
                 ? highlightPreviewMatches(previewRoot, search, { matchCase, wholeWord, useRegex })
                 : (clearPreviewHighlights(previewRoot), []);
             setTimeout(() => { suspendObserverRef.current = false; }, 0);
@@ -261,7 +310,16 @@ export function FindReplaceBar({
         }
         decoratedEditorRef.current = ed;
         decoratedModelRef.current = model;
-        if (!model || !search || !editorSearchReady(model)) {
+        const { verdict, key } = model && search ? editorVerdict(model) : { verdict: 'slow', key: '' };
+        if (verdict === 'checking') {
+            waitFor(key);
+            // After an edit the highlights move with the text; keep them until
+            // the new text is checked instead of flashing on every keystroke.
+            if (!resetIndex) return;
+        } else {
+            waitingSearch.current = null;
+        }
+        if (!model || !search || verdict !== 'ok') {
             clearDeco();
             matchRangesRef.current = [];
             setMatches({ total: 0, current: 0 });
@@ -276,6 +334,10 @@ export function FindReplaceBar({
             matchRangesRef.current = found;
 
             if (resetIndex) currentIdxRef.current = 0;
+            if (fromOffset !== undefined) {
+                const next = found.findIndex(match => model.getOffsetAt(match.range.getStartPosition()) >= fromOffset);
+                currentIdxRef.current = next === -1 ? 0 : next;
+            }
             const idx = found.length > 0
                 ? Math.min(currentIdxRef.current, found.length - 1)
                 : 0;
@@ -316,7 +378,7 @@ export function FindReplaceBar({
             clearDeco();
             setMatches({ total: 0, current: 0 });
         }
-    }, [search, matchCase, wholeWord, useRegex, getEditor, getPreviewElement, clearDeco, clearPreview, editorSearchReady, previewSearchReady]);
+    }, [search, matchCase, wholeWord, useRegex, getEditor, getPreviewElement, clearDeco, clearPreview, editorVerdict, previewVerdict]);
     doSearchRef.current = doSearch;
 
     // Re-run search when the query, the options, or the target (editor vs
@@ -380,6 +442,12 @@ export function FindReplaceBar({
         if (!ed?.getModel()) return;
         let timer: number | undefined;
         const subscription = ed.onDidChangeModelContent(() => {
+            // Someone types: a search still waiting for its check must not
+            // move the selection or replace anything under them.
+            if (!replacingRef.current) {
+                queuedReplaces.current = [];
+                if (waitingSearch.current) waitingSearch.current.moveSelection = false;
+            }
             window.clearTimeout(timer);
             timer = window.setTimeout(() => doSearch(false, false), 30);
         });
@@ -409,21 +477,40 @@ export function FindReplaceBar({
 
     // Matches computed against the document as it is right now. Replace never
     // trusts cached ranges, which may predate the latest edit.
-    const findCurrentMatches = useCallback((model: editor.ITextModel): editor.FindMatch[] | null => {
-        if (!search || !editorSearchReady(model)) return null;
+    const findCurrentMatches = useCallback((model: editor.ITextModel): editor.FindMatch[] | 'checking' => {
+        if (!search) return [];
+        const { verdict } = editorVerdict(model);
+        if (verdict !== 'ok') return verdict === 'checking' ? 'checking' : [];
         try {
             return model.findMatches(search, true, useRegex, matchCase, wholeWord ? WORD_SEPARATORS : null, true);
         } catch {
-            return null; // invalid regex
+            return []; // invalid regex
         }
-    }, [search, useRegex, matchCase, wholeWord, editorSearchReady]);
+    }, [search, useRegex, matchCase, wholeWord, editorVerdict]);
+
+    /** Applies replacements as one undo step. */
+    const applyReplacements = useCallback((ed: editor.IStandaloneCodeEditor, edits: editor.IIdentifiedSingleEditOperation[]) => {
+        replacingRef.current = true;
+        try {
+            ed.pushUndoStop();
+            ed.executeEdits('find-replace', edits);
+            ed.pushUndoStop();
+        } finally {
+            replacingRef.current = false;
+        }
+    }, []);
 
     const handleReplace = useCallback(() => {
         const ed = getEditor();
         const model = ed?.getModel();
         if (!ed || !model) return;
         const found = findCurrentMatches(model);
-        if (!found || found.length === 0) {
+        if (found === 'checking') {
+            doSearch(false, false);
+            queuedReplaces.current.push('one');
+            return;
+        }
+        if (found.length === 0) {
             doSearch();
             return;
         }
@@ -432,42 +519,36 @@ export function FindReplaceBar({
         const selection = ed.getSelection();
         const target = selection ? found.find(match => match.range.equalsRange(selection)) : undefined;
         if (!target) {
-            const from = selection ? model.getOffsetAt(selection.getStartPosition()) : 0;
-            const next = found.findIndex(match => model.getOffsetAt(match.range.getStartPosition()) >= from);
-            currentIdxRef.current = next === -1 ? 0 : next;
-            doSearch();
+            doSearch(false, true, selection ? model.getOffsetAt(selection.getStartPosition()) : 0);
             return;
         }
         const text = expandReplacement(replace, target.matches, useRegex);
         const insertedEnd = model.getOffsetAt(target.range.getStartPosition()) + text.length;
-        ed.pushUndoStop();
-        ed.executeEdits('find-replace', [{ range: target.range, text, forceMoveMarkers: true }]);
-        ed.pushUndoStop();
+        applyReplacements(ed, [{ range: target.range, text, forceMoveMarkers: true }]);
         // Continue with the first match after the inserted text, so a
         // replacement that itself matches is not replaced again.
-        const after = findCurrentMatches(model) ?? [];
-        const next = after.findIndex(match => model.getOffsetAt(match.range.getStartPosition()) >= insertedEnd);
-        currentIdxRef.current = next === -1 ? 0 : next;
-        doSearch();
-    }, [replace, useRegex, getEditor, doSearch, findCurrentMatches]);
+        doSearch(false, true, insertedEnd);
+    }, [replace, useRegex, getEditor, doSearch, findCurrentMatches, applyReplacements]);
 
     const handleReplaceAll = useCallback(() => {
         const ed = getEditor();
         const model = ed?.getModel();
         if (!ed || !model) return;
         const found = findCurrentMatches(model);
-        if (!found || found.length === 0) return;
-        const edits = [...found].reverse().map(match => ({
+        if (found === 'checking') {
+            doSearch(false, false);
+            queuedReplaces.current.push('all');
+            return;
+        }
+        if (found.length === 0) return;
+        applyReplacements(ed, [...found].reverse().map(match => ({
             range: match.range,
             text: expandReplacement(replace, match.matches, useRegex),
-        }));
-        // One undo step for the whole Replace All.
-        ed.pushUndoStop();
-        ed.executeEdits('find-replace-all', edits);
-        ed.pushUndoStop();
+        })));
         currentIdxRef.current = 0;
         doSearch(true);
-    }, [replace, useRegex, getEditor, doSearch, findCurrentMatches]);
+    }, [replace, useRegex, getEditor, doSearch, findCurrentMatches, applyReplacements]);
+    replaceRef.current = { one: handleReplace, all: handleReplaceAll };
 
     const handleClose = useCallback(() => {
         clearDeco();

@@ -11,6 +11,7 @@ vi.mock('./heavyTasks', () => ({
     checkRegexSpeed: vi.fn(async () => speed.verdict),
 }));
 
+import { checkRegexSpeed } from './heavyTasks';
 import {
     addMark, clearMarks, lastFindQuery, MARK_STYLE_COUNT, MAX_MARKED_PER_MARK, marksOf, nextMarked, onMarkProblem,
     onMarksChanged, removeMark, setLastFindQuery,
@@ -24,8 +25,10 @@ function fakeModel(text: string) {
     const disposeListeners = new Set<() => void>();
     const decorations = new Map<string, { range: Range; options: { inlineClassName: string } }>();
     let nextId = 1;
+    let version = 1;
     let disposed = false;
     const model = {
+        getVersionId: () => version,
         findMatches(search: string, _editable: boolean, isRegex: boolean, matchCase: boolean, separators: string | null, _captures: boolean, limit: number) {
             const source = isRegex ? search : search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const regex = new RegExp(separators !== null ? `(?<![\\w])${source}(?![\\w])` : source, matchCase ? 'g' : 'gi');
@@ -67,7 +70,7 @@ function fakeModel(text: string) {
     return {
         model: model as unknown as editor.ITextModel,
         decorations,
-        setText(next: string) { lines = next.split('\n'); changeListeners.forEach(listener => listener()); },
+        setText(next: string) { lines = next.split('\n'); version++; changeListeners.forEach(listener => listener()); },
         dispose() { disposeListeners.forEach(listener => listener()); disposed = true; },
         classesAt: () => [...decorations.values()].map(d => d.options.inlineClassName),
     };
@@ -185,6 +188,24 @@ describe('marks', () => {
         expect(problems[0]).toContain('turned off');
         speed.verdict = 'ok';
         stop();
+    });
+
+    it('check a regular expression again when the text changes during the check', async () => {
+        const fake = fakeModel('aaa');
+        const search = vi.spyOn(fake.model, 'findMatches');
+        // The first check is about the old text; the new one is too slow.
+        vi.mocked(checkRegexSpeed).mockImplementationOnce(async () => {
+            fake.setText('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!');
+            speed.verdict = 'slow';
+            return 'ok';
+        });
+        try {
+            await addMark(fake.model, query('a{2,}', { regex: true }));
+            expect(marksOf(fake.model)[0]).toMatchObject({ off: true, count: 0 });
+            expect(search).not.toHaveBeenCalled();
+        } finally {
+            speed.verdict = 'ok';
+        }
     });
 
     it('remember what Find searched for', () => {

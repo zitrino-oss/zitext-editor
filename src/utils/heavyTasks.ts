@@ -69,15 +69,26 @@ export function regexGuardAvailable(): boolean {
 /** How long a Find regular expression may take on the document. */
 const REGEX_TIME_LIMIT_MS = 1500;
 
+export interface RegexCheckOptions {
+    timeLimitMs?: number;
+    /** Run the pattern on each line by itself, as the editor does (see editorRegex.ts). */
+    byLine?: boolean;
+    /** Stops the check. Its result then means nothing. */
+    signal?: AbortSignal;
+}
+
 /**
  * 'slow' when the pattern doesn't finish on this text within the limit
  * (catastrophic backtracking such as `(a+)+$`), so the caller refuses it
  * instead of freezing the window. An invalid pattern counts as 'ok': the
  * caller reports invalid patterns itself.
  */
-export async function checkRegexSpeed(pattern: string, flags: string, text: string, timeLimitMs = REGEX_TIME_LIMIT_MS, allMatches = false): Promise<'ok' | 'slow'> {
+export async function checkRegexSpeed(
+    pattern: string, flags: string, text: string,
+    { timeLimitMs = REGEX_TIME_LIMIT_MS, byLine = false, signal }: RegexCheckOptions = {},
+): Promise<'ok' | 'slow'> {
     try {
-        await runHeavyTaskOffThread({ kind: 'regexRun', pattern, flags, text, allMatches }, timeLimitMs);
+        await runHeavyTaskOffThread({ kind: 'regexRun', pattern, flags, text, byLine }, timeLimitMs, signal);
         return 'ok';
     } catch (error) {
         return error instanceof HeavyTaskTimeout ? 'slow' : 'ok';

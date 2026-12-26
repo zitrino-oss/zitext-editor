@@ -79,3 +79,30 @@ describe('formatXml finds the real DOCTYPE', () => {
         expect(formatXml('<r><![CDATA[<!DOCTYPE y []>]]></r>')).toContain('<![CDATA[<!DOCTYPE y []>]]>');
     });
 });
+
+describe('formatXml keeps white space that is content', () => {
+    it.each([
+        ['a space', '<sep> </sep>'],
+        ['tabs and line breaks', '<sep>\t\n </sep>'],
+        ['a no-break space', '<sep>\u00A0</sep>'],
+        ['an em space written as a reference', '<sep>&#8195;</sep>'],
+        ['a space written as a reference', '<sep>&#32;</sep>'],
+    ])('keeps %s as an element\'s only text', (_name, element) => {
+        expect(formatXml(`<r><a>x</a>${element}</r>`)).toBe(`<r>\n  <a>x</a>\n  ${element}\n</r>`);
+    });
+
+    it('does not indent next to text that is not XML white space', () => {
+        expect(formatXml('<r>\u00A0<a/></r>')).toBe('<r>\u00A0<a/></r>');
+        expect(formatXml('<r><a/>\u2028<b/></r>')).toBe('<r><a/>\u2028<b/></r>');
+    });
+
+    it('still replaces white space between elements', () => {
+        expect(formatXml('<r> <a> <b/>\n\n</a>\t<!-- c --> </r>'))
+            .toBe('<r>\n  <a>\n    <b/>\n  </a>\n  <!-- c -->\n</r>');
+    });
+
+    it('gives the same result when it runs again', () => {
+        const once = formatXml('<r><sep> </sep><a><b> </b></a><c>\n</c></r>');
+        expect(formatXml(once)).toBe(once);
+    });
+});
