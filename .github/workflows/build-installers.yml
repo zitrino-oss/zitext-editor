@@ -1,0 +1,230 @@
+name: Build installers
+
+# Builds the unsigned installers for every platform. The release workflow and
+# the release rehearsal both call this file, so a rehearsal builds exactly what
+# a release would.
+#
+# These jobs run code from hundreds of npm and Cargo packages. They must never
+# get a secret or a write permission: signing and publishing happen in other
+# jobs, which run no dependency code. For the same reason nothing here restores
+# or saves a cache.
+on:
+  workflow_call:
+    outputs:
+      macos-arm64:
+        description: Checksum of the file in the artifact unsigned-macos-arm64
+        value: ${{ jobs.macos.outputs.arm64 }}
+      macos-x64:
+        description: Checksum of the file in the artifact unsigned-macos-x64
+        value: ${{ jobs.macos.outputs.x64 }}
+      windows:
+        description: Checksums of the files in the artifact unsigned-windows
+        value: ${{ jobs.windows.outputs.checksums }}
+      linux:
+        description: Checksums of the files in the artifact unsigned-linux
+        value: ${{ jobs.linux.outputs.checksums }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    # Each matrix job sets the output named after its own architecture.
+    outputs:
+      arm64: ${{ steps.checksums.outputs.arm64 }}
+      x64: ${{ steps.checksums.outputs.x64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.94.0
+          targets: ${{ matrix.target }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The app only. scripts/package-macos.sh makes the disk image after
+      # signing, because the image has to contain the signed app.
+      - name: Build Tauri app
+        run: npm run tauri build -- --target "$TARGET" --bundles app --no-sign
+
+      # Artifacts don't keep file permissions, a tar archive does.
+      - name: Archive the app
+        run: |
+          mkdir unsigned
+          COPYFILE_DISABLE=1 tar -czf "unsigned/ZITEXT-macOS-$ARCH.app.tar.gz" \
+            -C "src-tauri/target/$TARGET/release/bundle/macos" "ZITEXT Editor.app"
+
+      - name: Record checksum
+        id: checksums
+        run: bash scripts/release-files.sh output "$ARCH" unsigned/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-macos-${{ matrix.arch }}
+          path: unsigned/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.94.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Tauri verifies the checksums of the WiX and NSIS tools it downloads.
+      - name: Build Tauri app
+        run: npm run tauri build
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          shopt -s nullglob
+          MSI=(src-tauri/target/release/bundle/msi/*.msi)
+          EXE=(src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if [ "${#MSI[@]}" -ne 1 ] || [ "${#EXE[@]}" -ne 1 ]; then
+            echo "::error::Expected one MSI and one NSIS installer, found: ${MSI[*]} ${EXE[*]}"
+            exit 1
+          fi
+          mkdir unsigned
+          mv "${MSI[0]}" "unsigned/ZITEXT-$VERSION-Windows-x64.msi"
+          mv "${EXE[0]}" "unsigned/ZITEXT-$VERSION-Windows-x64.exe"
+
+      - name: Record checksums
+        id: checksums
+        shell: bash
+        run: bash scripts/release-files.sh output checksums unsigned/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-windows
+          path: unsigned/*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux
+    # Pin to 22.04 so the resulting .deb links against glibc 2.35 and
+    # libwebkit2gtk-4.1 versions available on Ubuntu 22.04 LTS and newer.
+    # Building on ubuntu-latest produces artifacts that fail to launch on
+    # older-but-supported distros.
+    runs-on: ubuntu-22.04
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.94.0
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Tauri doesn't verify the AppImage tools it downloads, so put verified
+      # copies in its cache and stop it from downloading others from GitHub.
+      - name: Install verified AppImage tools
+        run: bash scripts/linux-bundle-tools.sh install
+
+      - name: Build Tauri app
+        run: npm run tauri build
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          shopt -s nullglob
+          APPIMAGE=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          DEB=(src-tauri/target/release/bundle/deb/*.deb)
+          if [ "${#APPIMAGE[@]}" -ne 1 ] || [ "${#DEB[@]}" -ne 1 ]; then
+            echo "::error::Expected one AppImage and one .deb, found: ${APPIMAGE[*]} ${DEB[*]}"
+            exit 1
+          fi
+          bash scripts/linux-bundle-tools.sh verify-appimage "${APPIMAGE[0]}"
+          mkdir unsigned
+          mv "${APPIMAGE[0]}" "unsigned/ZITEXT-$VERSION-Linux-x64.AppImage"
+          mv "${DEB[0]}" "unsigned/ZITEXT-$VERSION-Linux-amd64.deb"
+
+      - name: Record checksums
+        id: checksums
+        run: bash scripts/release-files.sh output checksums unsigned/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-linux
+          path: unsigned/*
+          if-no-files-found: error
+          retention-days: 7

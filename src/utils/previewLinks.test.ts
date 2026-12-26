@@ -37,6 +37,18 @@ describe('classifyPreviewLink', () => {
         expect(classifyPreviewLink('D:\\data\\x.csv', winDoc)).toEqual({ kind: 'file', path: 'D:\\data\\x.csv' });
     });
 
+    it('keeps relative links on the server and share of a network document', () => {
+        const shareDoc = '\\\\server\\share\\docs\\README.md';
+        expect(classifyPreviewLink('guide.md', shareDoc)).toEqual({ kind: 'file', path: '\\\\server\\share\\docs\\guide.md' });
+        expect(classifyPreviewLink('../other/x.md', shareDoc)).toEqual({ kind: 'file', path: '\\\\server\\share\\other\\x.md' });
+        // Climbing past the share would name another server.
+        for (const href of ['../../x.md', '../../../other.example/pub/x.md', '../../../../other.example@SSL/pub/x.md', '..\\..\\..\\other.example\\pub\\x.md', '%2E%2E/%2E%2E/%2E%2E/other.example/pub/x.md']) {
+            expect(classifyPreviewLink(href, shareDoc)).toEqual({ kind: 'ignore' });
+        }
+        expect(classifyPreviewLink('../../../../other.example/x.md', '\\\\wsl.localhost\\Ubuntu\\home\\README.md')).toEqual({ kind: 'ignore' });
+        expect(classifyPreviewLink('../../other.example/pub/x.md', '//server/share/README.md')).toEqual({ kind: 'ignore' });
+    });
+
     it('ignores relative links for untitled documents and paths above the root', () => {
         expect(classifyPreviewLink('docs/guide.md', null)).toEqual({ kind: 'ignore' });
         expect(classifyPreviewLink('../../../../x', '/a/b.md')).toEqual({ kind: 'ignore' });

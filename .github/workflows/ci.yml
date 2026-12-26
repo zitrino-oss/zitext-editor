@@ -4,20 +4,29 @@ name: CI
 # Consolidated into one workflow so each PR produces a SINGLE run (with several
 # jobs) instead of separate "CI" and "Dependency Audit" runs — easier to track.
 # Runs on PRs, pushes to main, and a weekly schedule (for the audits).
+#
+# A release needs a successful run of the "frontend" and "rust" jobs for the
+# tagged commit, and scripts/verify-release-commit.mjs finds them by name. So
+# don't add path filters to the push trigger, and when renaming one of these
+# jobs, change the name in that script and in the branch rules too.
 on:
   push:
     branches: [main]
   pull_request:
   schedule:
     - cron: '0 8 * * 1' # Weekly Monday 8:00 UTC
+  # Merges completed by auto-merge don't trigger the push event. This makes it
+  # possible to run CI for such a commit, or for a tag, by hand.
+  workflow_dispatch:
 
 # Least privilege: these jobs only need to read the repo.
 permissions:
   contents: read
 
-# Cancel superseded runs on the same ref to save CI minutes.
+# Cancel superseded runs on the same ref to save CI minutes. On main every
+# commit keeps its own run, because a release may need its result.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,8 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -48,6 +59,11 @@ jobs:
             exit 1
           fi
 
+      # A new Tauri version can need other AppImage tools than the ones the
+      # release build provides. Without this check only a release would notice.
+      - name: Verify the pinned AppImage tools match the Tauri CLI
+        run: bash scripts/linux-bundle-tools.sh check-cli
+
       - name: Lint
         run: npm run lint -- --max-warnings=0
 
@@ -62,8 +78,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -73,7 +91,10 @@ jobs:
           toolchain: 1.94.0
           components: rustfmt, clippy
 
+      # A manual run can decide whether a commit is released, and it can be started
+      # on any branch or tag. Every branch has a cache of its own, so don't use it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: github.event_name != 'workflow_dispatch'
         with:
           workspaces: src-tauri
 
@@ -105,8 +126,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -127,6 +150,8 @@ jobs:
       CARGO_NET_RETRY: "10"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:

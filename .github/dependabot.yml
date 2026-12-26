@@ -1,10 +1,18 @@
 version: 2
+# With the cooldown, Dependabot doesn't propose a version until it has been
+# public for a week, because a compromised release is usually noticed and
+# withdrawn within days. For npm this includes the indirect dependencies that an
+# update brings along. For Cargo it doesn't, so check the new versions in
+# Cargo.lock before approving. Security updates have no cooldown: Dependabot
+# opens them right away.
 updates:
   # Frontend dependencies (npm)
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -49,6 +57,8 @@ updates:
     directory: "/src-tauri"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -73,6 +83,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "dependencies"
       - "github-actions"

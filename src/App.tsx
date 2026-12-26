@@ -44,7 +44,7 @@ import {
     redo, selectAll, toggleLineComment, undo,
 } from './utils/editorCommands';
 import monaco, { ZITEXT_THEME, defineEditorTheme } from './monaco-config';
-import { getModelForTab, modelUriForTab } from './utils/editorModels';
+import { getModelForTab, modelUriForTab, syncKeptModel } from './utils/editorModels';
 import { initialModelText } from './utils/initialModelText';
 import { fileWatcher } from './utils/fileWatcher';
 import { markOpenListenersReady } from './utils/openRequests';
@@ -77,7 +77,7 @@ async function scratchpadReadyToQuit(): Promise<boolean> {
 }
 import type { PromptRequest } from './components/InputPrompt';
 import type { AppearancePreview } from './components/SettingsModal';
-import { checkRegexSpeed } from './utils/heavyTasks';
+import { checkEditorRegex } from './utils/editorRegex';
 
 // Loaded on first use; it stays mounted (hidden) afterwards.
 const FindInFiles = lazy(() => import('./components/FindInFiles').then(module => ({ default: module.FindInFiles })));
@@ -623,7 +623,10 @@ function App() {
 
         const uri = modelUriForTab(tabId);
         let model = getModelForTab(tabId);
-        if (!model) {
+        if (model) {
+            // Shown as a preview, the tab can be newer than its model.
+            syncKeptModel(model, getTabContent(tabId) ?? tab.content);
+        } else {
             model = monaco.editor.createModel(initialModelText(tab.content), tab.language, monaco.Uri.parse(uri));
         }
 
@@ -636,6 +639,7 @@ function App() {
                 model,
                 automaticLayout: false,
                 readOnly: false,
+                links: false,
             });
         const targetEditor = visibleEditor ?? temporaryEditor;
 
@@ -654,7 +658,7 @@ function App() {
         } finally {
             temporaryEditor?.dispose();
         }
-    }, [tabs, leftEditorInstance, rightEditorInstance, updateTabContentAndAutosave]);
+    }, [tabs, leftEditorInstance, rightEditorInstance, updateTabContentAndAutosave, getTabContent]);
 
     const handleSave = useCallback(async (tabId: string): Promise<boolean> => {
         let contentOverride: string | undefined;
@@ -1216,7 +1220,7 @@ function App() {
         const problem = markProblem(query);
         if (problem) return problem;
         if (query.regex) {
-            if (await checkRegexSpeed(query.text, query.caseSensitive ? 'gmu' : 'gimu', model.getValue()) === 'slow') {
+            if (await checkEditorRegex(model, query.text, query.caseSensitive) === 'slow') {
                 return 'That regular expression takes too long on this document. Try a simpler pattern.';
             }
         }

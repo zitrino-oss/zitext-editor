@@ -1,12 +1,8 @@
 [advisories]
 # Owner for every temporary exception below: ZITEXT security maintainers.
-# Last reviewed: 2026-10-07. Next mandatory review: 2027-01-07. Remove an exception as soon as its
-# upstream dependency accepts a patched version.
-# RUSTSEC-2026-0097: rand unsound with a custom logger using rand::rng().
-# Rechecked 2026-10-07: the only affected copy is rand 0.7.3, a BUILD-time
-# dependency (selectors → phf_codegen → phf_generator) of Tauri's HTML parser;
-# the patched 0.8.6 is compile-time too (phf_macros) and the app ships the
-# patched 0.10. Remove once upstream drops 0.7.
+# Last checked against Cargo.lock: 2026-12-26. Next mandatory review: 2027-01-07.
+# Remove an exception as soon as its upstream dependency accepts a patched
+# version. DEPENDENCY_EXCEPTIONS.md lists the warnings that are not ignored here.
 #
 # RUSTSEC-2026-0194 / RUSTSEC-2026-0195: quick-xml < 0.41 XML-parsing DoS
 # advisories (quadratic duplicate-attribute check; unbounded namespace-decl
@@ -18,8 +14,6 @@
 # pins `quick-xml = "^0.39"` and cannot take 0.41 until upstream updates.
 # Remove these two once wayland-scanner bumps its quick-xml requirement.
 ignore = [
-  "RUSTSEC-2024-0429",
-  "RUSTSEC-2026-0097",
   "RUSTSEC-2026-0194",
   "RUSTSEC-2026-0195",
 ]

@@ -25,6 +25,7 @@ mod macos_single_instance;
 // The large file and log viewer: indexes, reads, filters and exports files
 // too big for the editor, without loading them whole.
 mod large_file;
+mod save;
 
 // Lazy static for dialog state management
 use std::sync::OnceLock;
@@ -307,46 +308,156 @@ fn strip_unc_prefix(p: PathBuf) -> PathBuf {
     p
 }
 
+/// The server and share a Windows path connects to, in lower case, for every
+/// spelling Windows accepts (`\\server\share\x`, `//server/share/x`,
+/// `\\?\UNC\server\share\x`), or the namespace of a device path
+/// (`\\.\pipe\x`). None for an ordinary local path, `\\?\C:\x` included.
+fn network_root(path: &str) -> Option<String> {
+    let path = path.replace('/', r"\").to_lowercase();
+    let (device, rest) = match path.strip_prefix(r"\??\") {
+        Some(rest) => (true, rest),
+        None => {
+            let rest = path.strip_prefix(r"\\")?;
+            match rest.strip_prefix(r"?\").or(rest.strip_prefix(r".\")) {
+                Some(rest) => (true, rest),
+                None => (false, rest),
+            }
+        }
+    };
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    if device {
+        // Windows resolves ".." here even past the drive or server the path
+        // starts with (`\\.\C:\..\UNC\server\share`), so such a path only
+        // ever stands for itself.
+        let climbs = |part: &str| part.len() > 1 && part.chars().all(|c| c == '.' || c == ' ');
+        if parts.clone().any(climbs) {
+            return Some(path);
+        }
+        let namespace = parts.next().unwrap_or_default();
+        if matches!(namespace.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            return None;
+        }
+        if namespace != "unc" {
+            return Some(format!(r"\\?\{namespace}"));
+        }
+    }
+    let server = parts.next().unwrap_or_default();
+    let share = parts.next().unwrap_or_default();
+    Some(format!(r"\\{server}\{share}"))
+}
+
+/// Network roots of everything granted so far. Kept when a grant ends: the
+/// user already connected to that server in this session.
+static KNOWN_NETWORK_ROOTS: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+/// Called when a grant is issued, with the path as given and its canonical
+/// form (a mapped drive or DFS path leads to a differently named server).
+fn remember_network_root(path: &std::path::Path) {
+    if let Some(root) = network_root(&path.to_string_lossy()) {
+        if let Ok(mut known) = KNOWN_NETWORK_ROOTS.get_or_init(Default::default).lock() {
+            known.insert(root);
+        }
+    }
+}
+
+fn is_unknown_network_path(path: &str) -> bool {
+    network_root(path).is_some_and(|root| {
+        !KNOWN_NETWORK_ROOTS
+            .get_or_init(Default::default)
+            .lock()
+            .is_ok_and(|known| known.contains(&root))
+    })
+}
+
+/// Must pass before the filesystem is asked about a path the renderer sent.
+/// On Windows even checking whether `\\server\share\x` exists connects to that
+/// server and signs in to it, so a server the user has not opened anything
+/// from is refused by its name alone.
+fn may_touch(path: &std::path::Path) -> bool {
+    !cfg!(windows) || !is_unknown_network_path(&path.to_string_lossy())
+}
+
 fn grants() -> &'static std::sync::Mutex<Vec<PathGrant>> {
     FILE_GRANTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 /// Issues a single-file grant for the given path. Idempotent.
 fn grant_file(path: &std::path::Path) {
-    let Some(canonical) = canonical_form(path) else {
-        return;
-    };
-    if let Ok(mut g) = grants().lock() {
-        if !g.iter().any(|x| !x.recursive && x.canonical == canonical) {
-            g.push(PathGrant {
-                canonical,
-                recursive: false,
-            });
-        }
+    if let Some(canonical) = canonical_form(path) {
+        grant_place(path, canonical, false);
     }
 }
 
 /// Issues a recursive folder grant. The folder itself and any descendants
 /// (after canonicalization) become accessible.
 fn grant_folder(path: &std::path::Path) {
-    let Some(canonical) = canonical_form(path) else {
-        return;
-    };
+    if let Some(canonical) = canonical_form(path) {
+        grant_place(path, canonical, true);
+    }
+}
+
+/// Records a grant for exactly the place `path` was found to lead to. The
+/// place is not looked up again: by then the path could lead elsewhere.
+fn grant_place(path: &std::path::Path, canonical: PathBuf, recursive: bool) {
+    remember_network_root(path);
+    remember_network_root(&canonical);
     if let Ok(mut g) = grants().lock() {
-        if !g.iter().any(|x| x.recursive && x.canonical == canonical) {
+        if !g
+            .iter()
+            .any(|x| x.recursive == recursive && x.canonical == canonical)
+        {
             g.push(PathGrant {
                 canonical,
-                recursive: true,
+                recursive,
             });
         }
     }
 }
 
+/// Where a path stored in an earlier session leads, if that is still where it
+/// led then. Stored paths are canonical, so one that now resolves to another
+/// place was replaced by a link (or passes through one). The user never chose
+/// that place, and it must not become accessible on the strength of the old
+/// choice.
+fn unmoved_place(stored: &std::path::Path) -> Option<PathBuf> {
+    // A rename that only changes letter case is still the same place where
+    // names are case-insensitive.
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || (cfg!(any(windows, target_os = "macos"))
+                && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+    };
+    canonical_form(stored).filter(|canonical| same(canonical, stored))
+}
+
+/// Grants a file remembered from an earlier session. False when the path
+/// leads somewhere else now; the user can still open it with File → Open.
+fn grant_stored_file(path: &std::path::Path) -> bool {
+    grant_stored(path, false)
+}
+
+/// The same for the project folder that was open.
+fn grant_stored_folder(path: &std::path::Path) -> bool {
+    grant_stored(path, true)
+}
+
+fn grant_stored(path: &std::path::Path, recursive: bool) -> bool {
+    let place = unmoved_place(path);
+    let unmoved = place.is_some();
+    if let Some(place) = place {
+        grant_place(path, place, recursive);
+    }
+    unmoved
+}
+
 /// Returns true if any active grant covers this path.
 fn is_authorized(path: &std::path::Path) -> bool {
-    let Some(canonical) = canonical_form(path) else {
-        return false;
-    };
+    canonical_form(path).is_some_and(|canonical| grant_covers(&canonical))
+}
+
+/// The same for a path that is known to be canonical.
+fn grant_covers(canonical: &std::path::Path) -> bool {
     let Ok(g) = grants().lock() else {
         return false;
     };
@@ -359,44 +470,121 @@ fn is_authorized(path: &std::path::Path) -> bool {
     })
 }
 
+/// What the grants say about a path the renderer sent.
+#[derive(Debug, PartialEq)]
+enum Access {
+    Granted(PathBuf),
+    /// Granted, but the folder that held it was deleted or renamed. Holds the
+    /// place that was compared with the grants.
+    FolderMissing(PathBuf),
+    Refused(String),
+}
+
 /// Validates the path AND verifies a grant covers it.
+///
+/// Every path without a grant gets the same answer, so asking about one does
+/// not tell whether it exists or what is there.
+fn check_access(path: &str) -> Access {
+    let denied = || Access::Refused(ACCESS_DENIED.to_string());
+    if has_parent_part(path, cfg!(windows)) {
+        return denied();
+    }
+    let validated = match validate_path(path) {
+        Ok(validated) => validated,
+        Err(reason) => {
+            let path = std::path::Path::new(path);
+            return if may_touch(path) && is_authorized(path) {
+                Access::Refused(reason)
+            } else {
+                denied()
+            };
+        }
+    };
+    if is_broken_link(&validated) && !is_granted_by_itself(&validated) {
+        return denied();
+    }
+    if is_authorized(&validated) {
+        return Access::Granted(validated);
+    }
+    match place_in_missing_folder(&validated) {
+        Some(place) if grant_covers(&place) => Access::FolderMissing(place),
+        _ => denied(),
+    }
+}
+
+/// `check_access` for commands that only go on with a granted path.
 /// This is the standard guard for fs commands that take a user-supplied path.
 fn authorize_path(path: &str) -> Result<PathBuf, String> {
-    let validated = validate_path(path)?;
-    if !is_authorized(&validated) {
-        if granted_but_folder_missing(&validated) {
-            return Err(format!(
-                "{PARENT_MISSING}: the folder that contained this file no longer exists. \
-                 Use Save As to save it somewhere else."
-            ));
-        }
-        return Err(
-            "Access denied: this path has not been opened or saved in this session. \
-             Open it via File → Open or by dragging it into the window."
-                .to_string(),
-        );
+    match check_access(path) {
+        Access::Granted(validated) => Ok(validated),
+        Access::FolderMissing(_) => Err(format!(
+            "{PARENT_MISSING}: the folder that contained this file no longer exists. \
+             Use Save As to save it somewhere else."
+        )),
+        Access::Refused(reason) => Err(reason),
     }
-    Ok(validated)
 }
+
+const ACCESS_DENIED: &str =
+    "Access denied: this path has not been opened or saved in this session. \
+     Open it via File → Open or by dragging it into the window.";
 
 const PARENT_MISSING: &str = "ZITEXT_PARENT_MISSING";
 
-/// A path the user opened (or a folder they granted) whose containing folder
-/// was since deleted or renamed: it can't be canonicalized any more, so the
-/// grant no longer matches, but it is the same path the user chose.
-fn granted_but_folder_missing(path: &std::path::Path) -> bool {
-    if canonical_form(path).is_some() || path.parent().is_none_or(|parent| parent.exists()) {
-        return false;
-    }
-    grants().lock().is_ok_and(|g| {
-        g.iter().any(|grant| {
-            if grant.recursive {
-                path.starts_with(&grant.canonical)
-            } else {
-                path == grant.canonical
-            }
+/// True when a path goes up a folder with "..". After a link, "up" is beside
+/// the place the link leads to, so what such a path finds depends on what
+/// exists outside the granted folder. The app never sends one: links in a
+/// document are resolved before they are opened. Windows also reads ".. "
+/// and "..." as going up, or ignores them.
+fn has_parent_part(path: &str, windows: bool) -> bool {
+    path.split(|c| c == '/' || (windows && c == '\\'))
+        .any(|part| {
+            part == ".."
+                || (windows && part.len() > 1 && part.chars().all(|c| c == '.' || c == ' '))
+        })
+}
+
+/// A link whose target can't be found. A link to something outside a granted
+/// folder is refused, so a broken one is refused as well: otherwise the
+/// answer would tell whether its target exists.
+fn is_broken_link(path: &std::path::Path) -> bool {
+    !path.exists() && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// True when the user chose this very file, not just a folder it is in.
+fn is_granted_by_itself(path: &std::path::Path) -> bool {
+    canonical_form(path).is_some_and(|canonical| {
+        grants().lock().is_ok_and(|g| {
+            g.iter()
+                .any(|grant| !grant.recursive && grant.canonical == canonical)
         })
     })
+}
+
+/// Where a path would be if its folder, which was deleted or renamed, still
+/// existed: it can't be canonicalized any more, so its nearest folder that
+/// does exist is. None if its folder exists, or if that nearest one is a
+/// broken link.
+fn place_in_missing_folder(path: &std::path::Path) -> Option<PathBuf> {
+    if path.parent()?.exists() {
+        return None;
+    }
+    let nearest = path
+        .ancestors()
+        .skip(1)
+        .find(|folder| fs::symlink_metadata(folder).is_ok());
+    // Nothing of it is left, as with a drive that was ejected on Windows.
+    let Some(nearest) = nearest else {
+        return Some(path.to_path_buf());
+    };
+    if is_broken_link(nearest) {
+        return None;
+    }
+    let missing = path.strip_prefix(nearest).ok()?;
+    let folder = nearest
+        .canonicalize()
+        .map_or_else(|_| nearest.to_path_buf(), strip_unc_prefix);
+    Some(folder.join(missing))
 }
 
 /// Ends access to a project folder the user closed or replaced, keeping
@@ -405,7 +593,11 @@ fn granted_but_folder_missing(path: &std::path::Path) -> bool {
 /// access.
 #[tauri::command]
 fn release_folder_access(folder: String, keep_paths: Vec<String>) {
-    let Some(canonical) = canonical_form(std::path::Path::new(&folder)) else {
+    let folder = std::path::Path::new(&folder);
+    if !may_touch(folder) {
+        return;
+    }
+    let Some(canonical) = canonical_form(folder) else {
         return;
     };
     for path in keep_paths.iter().take(MAX_SESSION_FILES * 5) {
@@ -440,6 +632,9 @@ fn revoke_file_grant(path: &std::path::Path) {
 /// If the file exists, it's canonicalized. If not, it checks the path as provided.
 fn validate_path(path: &str) -> Result<PathBuf, String> {
     let path_buf = PathBuf::from(path);
+    if !may_touch(&path_buf) {
+        return Err(ACCESS_DENIED.to_string());
+    }
 
     // Use canonicalize if the path exists to resolve symlinks and relative segments.
     // If it doesn't exist (e.g., when saving a new file), normalize manually to
@@ -735,12 +930,14 @@ fn get_config_path(app: tauri::AppHandle) -> Result<PathBuf, String> {
         })
 }
 
-/// Writes a user document through a same-directory temporary file and then
-/// atomically replaces the destination. The temporary file is create-new,
-/// inherits the destination's permissions when one exists, and is flushed
-/// before publication.
-fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    atomic_write(path, bytes, false)
+/// Writes a user document (see `save`), in the folder the grant is for.
+/// `checked` is the file whose text was compared before, if it was.
+fn atomic_write_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    checked: Option<&save::CheckedFile>,
+) -> Result<(), String> {
+    save::save_document(path, bytes, checked, grant_covers)
 }
 
 /// Writes one of the app's own state files (settings and crash-recovery
@@ -748,10 +945,30 @@ fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String>
 /// (0600) in an owner-only directory (0700) on Unix, whatever the umask or the
 /// previous file's permissions were.
 fn atomic_write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Destination has no parent directory".to_string())?;
+    ensure_private_dir(parent)?;
+    // tempfile creates files owner-only (0600).
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_WRITE_PREFIX)
+        .tempfile_in(parent)
+        .map_err(|e| format!("Failed to create temporary file: {e}"))?;
+    temp.write_all(bytes)
+        .map_err(|e| format!("Failed to write temporary file: {e}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
+    persist_with_retry(temp, path)
+        .map_err(|e| format!("Failed to replace destination file: {e}"))?;
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("Failed to flush destination directory: {e}"))?;
     }
-    atomic_write(path, bytes, true)
+    sweep_stale_temp_files(parent);
+    Ok(())
 }
 
 /// Creates the app's config directory if needed and makes it owner-only.
@@ -825,71 +1042,6 @@ fn sweep_stale_temp_files(dir: &std::path::Path) {
     }
 }
 
-/// Overwrites a file in place, keeping its inode and therefore its hard
-/// links, ownership, ACLs and extended attributes. Not crash-atomic, so it is
-/// used only where the atomic replace cannot work or would break the file:
-/// if the write fails, the original content is put back.
-fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::{Seek, SeekFrom};
-    let original =
-        fs::read(path).map_err(|e| format!("Failed to read the file before saving: {e}"))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("Failed to open the file for writing: {e}"))?;
-    let written = file
-        .set_len(0)
-        .and_then(|_| file.write_all(bytes))
-        .and_then(|_| file.sync_all());
-    if let Err(error) = written {
-        let _ = file
-            .set_len(0)
-            .and_then(|_| file.seek(SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(&original))
-            .and_then(|_| file.sync_all());
-        return Err(format!("Failed to write the file: {error}"));
-    }
-    Ok(())
-}
-
-/// A file with several hard links must be written in place: replacing it
-/// would detach this name from the others, which would keep the old text.
-#[cfg(unix)]
-fn has_other_hard_links(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    metadata.nlink() > 1
-}
-#[cfg(not(unix))]
-fn has_other_hard_links(_metadata: &fs::Metadata) -> bool {
-    false
-}
-
-/// macOS: carry the original's ACL and extended attributes (Finder tags,
-/// quarantine, custom metadata) over to the replacement. Best effort: the
-/// save itself must not fail because metadata could not be copied.
-#[cfg(target_os = "macos")]
-fn copy_file_metadata(from: &std::path::Path, to: &std::path::Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(from), Ok(to)) = (
-        std::ffi::CString::new(from.as_os_str().as_bytes()),
-        std::ffi::CString::new(to.as_os_str().as_bytes()),
-    ) else {
-        return;
-    };
-    // SAFETY: both arguments are valid NUL-terminated paths; a null state is
-    // allowed by copyfile(3).
-    unsafe {
-        libc::copyfile(
-            from.as_ptr(),
-            to.as_ptr(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-        );
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn copy_file_metadata(_from: &std::path::Path, _to: &std::path::Path) {}
-
 /// Replaces `path` with the temporary file. On Windows a reader that holds the
 /// file without delete sharing (log tailers, antivirus) makes the replace fail
 /// for a moment, so access-denied and sharing violations are retried briefly.
@@ -912,73 +1064,6 @@ fn persist_with_retry(
             }
         }
     }
-}
-
-fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Destination has no parent directory".to_string())?;
-
-    // Private files always keep tempfile's owner-only default (0600).
-    let destination_metadata = if private {
-        None
-    } else {
-        fs::metadata(path).ok()
-    };
-    if destination_metadata
-        .as_ref()
-        .is_some_and(has_other_hard_links)
-    {
-        return write_in_place(path, bytes);
-    }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMP_WRITE_PREFIX);
-    #[cfg(unix)]
-    if !private && destination_metadata.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        // Match normal file creation semantics (0666 & !umask), rather than
-        // tempfile's owner-only default, for a newly-created user document.
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let mut temp = match builder.tempfile_in(parent) {
-        Ok(temp) => temp,
-        // The folder does not allow new files, but the document itself may
-        // still be writable (shared folders with per-file permissions).
-        Err(error)
-            if error.kind() == std::io::ErrorKind::PermissionDenied
-                && destination_metadata.is_some() =>
-        {
-            return write_in_place(path, bytes);
-        }
-        Err(error) => return Err(format!("Failed to create temporary file: {error}")),
-    };
-
-    if let Some(metadata) = &destination_metadata {
-        temp.as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|e| format!("Failed to preserve file permissions: {e}"))?;
-    }
-
-    temp.write_all(bytes)
-        .map_err(|e| format!("Failed to write temporary file: {e}"))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
-    if destination_metadata.is_some() {
-        copy_file_metadata(path, temp.path());
-    }
-    persist_with_retry(temp, path)
-        .map_err(|e| format!("Failed to replace destination file: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| format!("Failed to flush destination directory: {e}"))?;
-    }
-
-    sweep_stale_temp_files(parent);
-    Ok(())
 }
 
 /// Shows the native Open File dialog, grants the chosen path, and returns it.
@@ -1468,21 +1553,24 @@ fn write_file_content_sync(
     expected_hash: Option<String>,
     allow_read_only: bool,
 ) -> Result<FileWriteResult, String> {
+    let mut checked = None;
     if let Some(expected_hash) = expected_hash {
         let (current, metadata) = open_regular_file(&validated_path).map_err(|_| {
             "ZITEXT_FILE_CONFLICT: file changed or was removed before save".to_string()
         })?;
+        let same_file = current
+            .try_clone()
+            .map_err(|e| format!("Failed to read file: {e}"))?;
         let current_bytes = read_bounded(current)?;
         let current_modified = modified_millis(&metadata).unwrap_or(0);
         if expected_modified != Some(current_modified)
             || expected_size != Some(metadata.len())
             || expected_hash != content_hash(&current_bytes)
         {
-            return Err(
-                "ZITEXT_FILE_CONFLICT: file changed on disk since it was opened. Reload or review the external change before saving."
-                    .to_string(),
-            );
+            return Err(save::FILE_CHANGED.to_string());
         }
+        // The save replaces this file or none.
+        checked = Some(save::CheckedFile::from(same_file));
     }
 
     // A read-only file is protected on purpose (version control locks,
@@ -1519,7 +1607,7 @@ fn write_file_content_sync(
         let _ = fs::set_permissions(&validated_path, permissions);
     }
 
-    let written = atomic_write_file(&validated_path, &bytes);
+    let written = atomic_write_file(&validated_path, &bytes, checked.as_ref());
     #[cfg(windows)]
     if destination_read_only {
         if let Ok(metadata) = fs::metadata(&validated_path) {
@@ -1530,7 +1618,11 @@ fn write_file_content_sync(
     }
     written.map_err(|e| {
         dlog!("File write error: {}", e);
-        format!("Failed to write file: {e}")
+        if e == save::FILE_CHANGED {
+            e
+        } else {
+            format!("Failed to write file: {e}")
+        }
     })?;
 
     let metadata =
@@ -1998,7 +2090,7 @@ async fn set_opened_folder(app: tauri::AppHandle, path: Option<String>) -> Resul
 #[tauri::command]
 async fn save_session(
     app: tauri::AppHandle,
-    mut session: Vec<SessionFile>,
+    session: Vec<SessionFile>,
     active_tab_path: Option<String>,
 ) -> Result<(), String> {
     // The previous session may still hold unanswered crash-recovery data.
@@ -2015,17 +2107,32 @@ async fn save_session(
         return Ok(());
     }
     let mut settings = load_settings(app.clone()).await?;
-    if SESSION_LATE_RESTORE_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
-        // A late "Restore" has not reached the renderer yet, and may never
-        // (if the window crashed). Keep the stored files it has not reopened
-        // instead of refusing every snapshot, which left the rest of the
-        // session without crash recovery.
-        session = keep_unrestored_entries(session, std::mem::take(&mut settings.last_session));
-    }
-    let active_tab_path = validate_session_entries(&mut session, active_tab_path);
+    // A late "Restore" has not reached the renderer yet, and may never (if the
+    // window crashed). Keep the stored files it has not reopened instead of
+    // refusing every snapshot, which left the rest of the session without
+    // crash recovery.
+    let late = SESSION_LATE_RESTORE_PENDING.load(std::sync::atomic::Ordering::SeqCst);
+    let unrestored = late.then(|| std::mem::take(&mut settings.last_session));
+    let (session, active_tab_path) = session_to_store(session, active_tab_path, unrestored);
     settings.last_session = session;
     settings.active_tab_path = active_tab_path;
     write_settings_to_disk(app, settings).await
+}
+
+/// The session to write for a snapshot. Only the renderer's own entries are
+/// checked against the grants. Stored ones it has not fetched yet stay as they
+/// are: one that was not granted again may be the one with unsaved text.
+fn session_to_store(
+    mut session: Vec<SessionFile>,
+    active_tab_path: Option<String>,
+    unrestored: Option<Vec<SessionFile>>,
+) -> (Vec<SessionFile>, Option<String>) {
+    let active_tab_path = validate_session_entries(&mut session, active_tab_path);
+    if let Some(stored) = unrestored {
+        session = keep_unrestored_entries(session, stored);
+        trim_session_content(&mut session);
+    }
+    (session, active_tab_path)
 }
 
 /// A snapshot taken while a late "Restore" is pending: the renderer's tabs
@@ -2036,7 +2143,9 @@ fn keep_unrestored_entries(
     stored: Vec<SessionFile>,
 ) -> Vec<SessionFile> {
     let key = |path: &str| {
-        canonical_form(std::path::Path::new(path))
+        Some(std::path::Path::new(path))
+            .filter(|path| may_touch(path))
+            .and_then(canonical_form)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string())
     };
@@ -2084,23 +2193,37 @@ fn validate_session_entries(
         if entry.is_untitled {
             return true;
         }
-        match authorize_path(&entry.path) {
-            Ok(authorized) => {
-                entry.path = clean_path(authorized);
+        match check_access(&entry.path) {
+            // If the file's folder was deleted or renamed, the entry (and its
+            // unsaved text) is kept so the next launch can offer it as a
+            // Recovered tab instead of losing it.
+            // It is kept in the form that was checked: spelled any other way,
+            // or looked up again, it could lead somewhere else.
+            Access::Granted(place) | Access::FolderMissing(place) => {
+                entry.path = clean_path(place);
                 true
             }
-            // The file's folder was deleted or renamed: keep the entry (and
-            // its unsaved text) so the next launch can offer it as a
-            // Recovered tab instead of losing it.
-            Err(e) if e.starts_with(PARENT_MISSING) => true,
-            Err(e) => {
-                dlog!("Dropping session entry that is no longer authorized: {}", e);
+            Access::Refused(_reason) => {
+                dlog!(
+                    "Dropping session entry that is no longer authorized: {}",
+                    _reason
+                );
                 false
             }
         }
     });
     session.truncate(MAX_SESSION_FILES);
+    trim_session_content(session);
 
+    let clean = clean_path(authorize_path(&active_tab_path?).ok()?);
+    session
+        .iter()
+        .any(|entry| !entry.is_untitled && entry.path == clean)
+        .then_some(clean)
+}
+
+/// Strips recovery content beyond the per-buffer and total budgets, in order.
+fn trim_session_content(session: &mut Vec<SessionFile>) {
     let mut total_content_bytes = 0usize;
     for entry in session.iter_mut() {
         let Some(len) = entry.content.as_ref().map(String::len) else {
@@ -2117,12 +2240,6 @@ fn validate_session_entries(
     }
     // An untitled entry without content has nothing left to recover.
     session.retain(|entry| !entry.is_untitled || entry.content.is_some());
-
-    let clean = clean_path(authorize_path(&active_tab_path?).ok()?);
-    session
-        .iter()
-        .any(|entry| !entry.is_untitled && entry.path == clean)
-        .then_some(clean)
 }
 
 #[tauri::command]
@@ -2168,6 +2285,130 @@ async fn get_last_session(app: tauri::AppHandle) -> Result<Vec<SessionFile>, Str
     }
 
     Ok(filter_session_for_restore(settings.last_session, restore))
+}
+
+/// The question asked before a previous session is restored, and the files
+/// that agreeing to it gives access to.
+struct RestorePlan {
+    message: String,
+    files: Vec<String>,
+}
+
+/// Each file is on a line of the message: its own, or one that names its
+/// folder and how many files in it are meant. A native prompt can't scroll, so
+/// when the files are spread over more folders than it has room for, the
+/// folders with the fewest files are counted on a last line, not named.
+fn plan_restore(paths: &[String], open_folder: Option<&std::path::Path>) -> RestorePlan {
+    use std::path::Path;
+    const MAX_LINES: usize = 8;
+    let mut seen = HashSet::new();
+    let paths: Vec<&String> = paths.iter().filter(|path| seen.insert(*path)).collect();
+
+    // The files each line stands for, and the folder they are in.
+    let mut lines: Vec<(&Path, Vec<&String>)> = Vec::new();
+    let mut project: Vec<&String> = Vec::new();
+    if paths.len() <= MAX_LINES {
+        lines.extend(paths.iter().map(|path| (Path::new(path), vec![*path])));
+    } else {
+        for path in &paths {
+            let folder = Path::new(path).parent().unwrap_or(Path::new(path));
+            match lines.iter_mut().find(|(known, _)| *known == folder) {
+                Some((_, files)) => files.push(path),
+                None => lines.push((folder, vec![path])),
+            }
+        }
+        // The project that is open can be read anyway, so its folders share
+        // one line when there are too many, and leave room for the others.
+        if let (Some(open), true) = (open_folder, lines.len() > MAX_LINES) {
+            let (inside, others): (Vec<_>, Vec<_>) = lines
+                .into_iter()
+                .partition(|(folder, _)| folder.starts_with(open));
+            project.extend(inside.into_iter().flat_map(|(_, files)| files));
+            lines = others;
+        }
+        lines.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
+    }
+    let room = MAX_LINES - usize::from(!project.is_empty());
+    let unnamed = lines.split_off(room.min(lines.len()));
+
+    let mut message = format!(
+        "ZITEXT found a previous editing session with {} file(s). \
+         Restore those files and any recovered unsaved edits?\n",
+        paths.len()
+    );
+    // The mark tells a new line from a long one that continues.
+    if let (Some(open), false) = (open_folder, project.is_empty()) {
+        message.push_str(&format!(
+            "\n• {} file(s) in the open folder {} and its subfolders",
+            project.len(),
+            path_for_prompt(&open.to_string_lossy())
+        ));
+    }
+    for (folder, files) in &lines {
+        match files.as_slice() {
+            [path] => message.push_str(&format!("\n• {}", path_for_prompt(path))),
+            _ => message.push_str(&format!(
+                "\n• {} files in {}",
+                files.len(),
+                path_for_prompt(&folder.to_string_lossy())
+            )),
+        }
+    }
+    if !unnamed.is_empty() {
+        let files: usize = unnamed.iter().map(|(_, files)| files.len()).sum();
+        message.push_str(&format!(
+            "\n… and {files} more file(s) in {} other folder(s)",
+            unnamed.len()
+        ));
+    }
+    let files = paths.into_iter().cloned().collect();
+    RestorePlan { message, files }
+}
+
+/// A path as shown in a native prompt: on one line, the start and the end of
+/// a long one, without characters that could make it read as something else.
+fn path_for_prompt(path: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    const START: usize = 24;
+    let mut shown: Vec<char> = Vec::new();
+    for c in path.chars() {
+        let c = if is_unseen(c) || c == '•' {
+            '\u{FFFD}'
+        } else if is_blank(c) {
+            ' '
+        } else {
+            c
+        };
+        // A run of blanks would push the rest of the name out of view.
+        if c != ' ' || shown.last() != Some(&' ') {
+            shown.push(c);
+        }
+    }
+    if shown.len() > MAX_CHARS {
+        shown.splice(START..shown.len() - (MAX_CHARS - START - 1), ['…']);
+    }
+    shown.into_iter().collect()
+}
+
+/// Characters that show nothing themselves, or change how others are shown:
+/// controls, text direction marks, joiners, variation selectors and tags.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Characters that look like a space: the Unicode spaces, the Hangul fillers
+/// and the empty Braille pattern.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+        )
 }
 
 fn filter_session_for_restore(session: Vec<SessionFile>, restore: bool) -> Vec<SessionFile> {
@@ -3074,79 +3315,47 @@ async fn rebuild_native_menu(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// True when `new` is `old` with only its letter case changed, on a volume
-/// that treats the two names as the same file (default APFS and NTFS).
-fn is_case_only_rename(old: &std::path::Path, new: &std::path::Path) -> bool {
-    let (Some(old_name), Some(new_name)) = (old.file_name(), new.file_name()) else {
-        return false;
-    };
-    if old.parent() != new.parent()
-        || old_name == new_name
-        || old_name.to_string_lossy().to_lowercase() != new_name.to_string_lossy().to_lowercase()
-    {
-        return false;
-    }
-    let (Ok(old_meta), Ok(new_meta)) = (fs::metadata(old), fs::metadata(new)) else {
-        return false;
-    };
-    let old_id = file_identity(old, &old_meta);
-    !old_id.is_empty() && old_id == file_identity(new, &new_meta)
-}
-
-/// macOS: rename that fails if the destination exists (RENAME_EXCL).
-#[cfg(target_os = "macos")]
-fn rename_no_replace(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let to_c = |p: &std::path::Path| {
-        std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
-    };
-    let (old_c, new_c) = (to_c(old)?, to_c(new)?);
-    // SAFETY: both arguments are valid NUL-terminated paths.
-    if unsafe { libc::renamex_np(old_c.as_ptr(), new_c.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-/// Elsewhere: hard_link creates the destination with no-replace semantics;
-/// removing the old link completes the rename. A crash in between can leave
-/// two names but cannot destroy either file. Filesystems without hard links
-/// (FAT, exFAT, many SMB shares) fall back to a plain rename after checking
-/// that the destination does not exist.
-#[cfg(not(target_os = "macos"))]
-fn rename_no_replace(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
-    match fs::hard_link(old, new) {
-        Ok(()) => {
-            if let Err(error) = fs::remove_file(old) {
-                let _ = fs::remove_file(new);
-                return Err(error);
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(error) => match fs::symlink_metadata(new) {
-            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => fs::rename(old, new),
-            _ => Err(error),
-        },
-    }
-}
-
-fn rename_file_sync(old: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
-    if !old.is_file() {
+/// Renames `old`, which must be a canonical path, to the name of `new` in the
+/// same folder. Returns the path the file has now.
+fn rename_file_sync(old: &std::path::Path, new: &std::path::Path) -> Result<PathBuf, String> {
+    let checked = strip_unc_prefix(old.to_path_buf());
+    let folder = save::DocumentFolder::open(old, |real| real == checked)?;
+    let name = new
+        .file_name()
+        .ok_or_else(|| "Enter a file name.".to_string())?;
+    if folder.original()?.is_none() {
         return Err("Only regular files can be renamed".to_string());
     }
-    if is_case_only_rename(old, new) {
-        return fs::rename(old, new).map_err(|e| format!("Failed to rename the file: {e}"));
-    }
-    rename_no_replace(old, new).map_err(|e| {
+    folder.rename(name).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             "A file with that name already exists.".to_string()
         } else {
             format!("Failed to rename the file without overwriting the destination; use Save As if needed: {e}")
         }
-    })
+    })?;
+    Ok(folder.location_of(name))
+}
+
+/// Renames a file and moves its grant along. The user may have taken a while
+/// to confirm, so whether the paths still lead where they did is checked
+/// again; the rename then stays in the folder that was checked. `confirmed`:
+/// the user agreed to the new name, which has no grant of its own.
+fn rename_granted_file(
+    old: &std::path::Path,
+    target: &std::path::Path,
+    confirmed: bool,
+) -> Result<(), String> {
+    let unmoved = canonical_form(old) == Some(strip_unc_prefix(old.to_path_buf()));
+    if !unmoved || !is_authorized(old) || !(confirmed || is_authorized(target)) {
+        return Err(ACCESS_DENIED.to_string());
+    }
+    let canonical = rename_file_sync(old, target)?;
+    // Transfer any explicit file-grant on the old path to the new path so
+    // subsequent reads/writes against the renamed file keep working. Granted
+    // as it is: resolving the path again could lead somewhere else by now.
+    revoke_file_grant(old);
+    grant_place(target, canonical, false);
+    Ok(())
 }
 
 /// Checks a new file name typed by the user: one path component that every
@@ -3206,6 +3415,7 @@ fn rename_target(validated_old: &std::path::Path, new_path: &str) -> Result<Path
         .ok_or_else(|| "The file has no parent folder".to_string())?;
     let requested_folder = requested
         .parent()
+        .filter(|parent| may_touch(parent))
         .and_then(canonical_form)
         .ok_or_else(|| "A file can only be renamed within its folder".to_string())?;
     if requested_folder != folder {
@@ -3229,7 +3439,8 @@ async fn rename_file(
     // exactly that sibling; a renderer can't authorize paths by itself.
     // Authorize the path that will actually be renamed to, not the string the
     // renderer sent (they differ if it reaches the folder another way).
-    if authorize_path(&target.to_string_lossy()).is_err() {
+    let needs_consent = authorize_path(&target.to_string_lossy()).is_err();
+    if needs_consent {
         let old_name = validated_old
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -3260,11 +3471,10 @@ async fn rename_file(
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
-    rename_file_sync(&validated_old, &target)?;
-    // Transfer any explicit file-grant on the old path to the new path so
-    // subsequent reads/writes against the renamed file keep working.
-    revoke_file_grant(&validated_old);
-    grant_file(&target);
+    let (old, new) = (validated_old.clone(), target.clone());
+    tokio::task::spawn_blocking(move || rename_granted_file(&old, &new, needs_consent))
+        .await
+        .map_err(|e| format!("File rename worker failed: {e}"))??;
     retarget_wait_locks(&clean_path(validated_old), &clean_path(target));
     Ok(true)
 }
@@ -3912,27 +4122,32 @@ fn search_file(
 
         // Case-insensitive search runs on a lower-cased copy. Lower-casing can
         // change a character's length ("İ" becomes two characters), so keep,
-        // for every byte of the copy, the index of the original character it
-        // came from; match positions are mapped back through it.
-        let (haystack, origin_char): (std::borrow::Cow<'_, str>, Option<Vec<usize>>) =
+        // for every byte of the copy, where the original character it came
+        // from starts; match positions are mapped back through it.
+        let (haystack, origin): (std::borrow::Cow<'_, str>, Option<Vec<usize>>) =
             if options.case_sensitive {
                 (std::borrow::Cow::Borrowed(line), None)
             } else {
                 let mut lowered = String::with_capacity(line.len());
                 let mut origin = Vec::with_capacity(line.len());
-                for (index, character) in line.chars().enumerate() {
+                for (index, character) in line.char_indices() {
                     let before = lowered.len();
                     lowered.extend(character.to_lowercase());
                     origin.extend(std::iter::repeat_n(index, lowered.len() - before));
                 }
                 (std::borrow::Cow::Owned(lowered), Some(origin))
             };
-        let original_chars = || line.chars();
 
         let mut search_start = 0;
+        let mut attempts = 0u32;
         while search_start < haystack.len() {
             if results.len() >= options.max_results {
                 break;
+            }
+            // One line can hold millions of matches that are not whole words.
+            attempts = attempts.wrapping_add(1);
+            if attempts.is_multiple_of(4096) && !budget.check() {
+                return;
             }
 
             match haystack[search_start..].find(needle.as_str()) {
@@ -3941,50 +4156,45 @@ fn search_file(
                     let abs_start = search_start + rel;
                     let abs_end = abs_start + needle.len();
 
-                    // Positions of the match in the original line, in characters.
-                    let (char_start, char_end) = match &origin_char {
-                        None => (
-                            haystack[..abs_start].chars().count(),
-                            haystack[..abs_end].chars().count(),
-                        ),
-                        Some(origin) => (
-                            origin[abs_start],
-                            origin[abs_end.saturating_sub(1).max(abs_start)] + 1,
-                        ),
+                    // Where the match starts and ends in the original line.
+                    let (line_start, line_end) = match &origin {
+                        None => (abs_start, abs_end),
+                        Some(origin) => {
+                            let last = origin[abs_end.saturating_sub(1).max(abs_start)];
+                            let length = line[last..].chars().next().map_or(0, char::len_utf8);
+                            (origin[abs_start], last + length)
+                        }
                     };
+                    let (before, after) = (&line[..line_start], &line[line_end..]);
                     let is_word = |c: char| c.is_alphanumeric() || c == '_';
                     let ok = !options.whole_word
-                        || ((char_start == 0
-                            || !original_chars().nth(char_start - 1).is_some_and(is_word))
-                            && !original_chars().nth(char_end).is_some_and(is_word));
+                        || (!before.chars().next_back().is_some_and(is_word)
+                            && !after.chars().next().is_some_and(is_word));
 
                     if ok {
-                        // Convert character offsets in the original `line` to
-                        // UTF-16 code units: JavaScript strings are UTF-16, so
-                        // `.slice(start, end)` needs UTF-16 indices.
-                        // 2. Walk the original line to the same char positions and
-                        //    accumulate UTF-16 code units (BMP chars = 1, others = 2).
                         // Bound the preview returned over IPC while retaining
                         // the match and useful context on very long lines.
-                        let preview_start_char = char_start.saturating_sub(512);
+                        let preview_start = before
+                            .char_indices()
+                            .rev()
+                            .nth(511)
+                            .map_or(0, |(index, _)| index);
                         let mut preview = String::new();
-                        for character in line.chars().skip(preview_start_char) {
+                        for character in line[preview_start..].chars() {
                             if preview.len() + character.len_utf8() > MAX_SEARCH_PREVIEW_BYTES {
                                 break;
                             }
                             preview.push(character);
                         }
 
-                        let local_char_start = char_start.saturating_sub(preview_start_char);
-                        let local_char_end = char_end.saturating_sub(preview_start_char);
-                        let utf16_start = preview
-                            .chars()
-                            .take(local_char_start)
-                            .fold(0u32, |n, c| n + c.len_utf16() as u32);
-                        let utf16_end = preview
-                            .chars()
-                            .take(local_char_end)
-                            .fold(0u32, |n, c| n + c.len_utf16() as u32);
+                        // JavaScript strings are UTF-16, so `.slice(start,
+                        // end)` needs positions in UTF-16 code units.
+                        let utf16_position = |line_position: usize| {
+                            let end = (line_position - preview_start).min(preview.len());
+                            preview[..end].encode_utf16().count() as u32
+                        };
+                        let utf16_start = utf16_position(line_start);
+                        let utf16_end = utf16_position(line_end);
 
                         let result_bytes = path.as_os_str().len() + preview.len();
                         if budget.response_bytes.saturating_add(result_bytes)
@@ -4347,15 +4557,43 @@ fn set_window_theme(window: tauri::Window, theme: String) -> Result<(), String> 
 async fn open_url_in_browser(app: tauri::AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
-    let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("zitext.com") {
-        return Err("Only https://zitext.com URLs are permitted".to_string());
-    }
-
+    let parsed = validate_website_link(&url)?;
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("Failed to open URL: {e}"))
 }
+
+fn validate_website_link(url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("zitext.com") {
+        return Err("Only https://zitext.com URLs are permitted".to_string());
+    }
+    if climbs_folders(&parsed) {
+        return Err(LINK_CLIMBS_FOLDERS.to_string());
+    }
+    Ok(parsed)
+}
+
+const LINK_CLIMBS_FOLDERS: &str = "Links with \"..\" between slashes can't be opened";
+
+/// Whether a link has a ".." step left in it. On Windows a link is first tried
+/// as the path of a folder, where each ".." cancels the step before it, so
+/// "https://a.example/?/../../../Users" would open a folder on this computer.
+/// The parser has already resolved these steps in the path of a web link.
+fn climbs_folders(link: &url::Url) -> bool {
+    link.as_str().split(['/', '\\']).any(|step| step == "..")
+}
+
+const MAX_EMAIL_LINK_BYTES: usize = 1000;
+/// How much of a web link the confirmation shows, after the site's name.
+const MAX_SHOWN_LINK_CHARS: usize = 300;
+/// How much of an email link's addresses the confirmation names before the
+/// link itself, which is shown in full.
+const MAX_SHOWN_ADDRESS_CHARS: usize = 200;
+/// Where the confirmation breaks lines on Windows. Its message box cuts a long
+/// run of text without spaces short instead of wrapping it, sooner when the
+/// letters are wide.
+const PROMPT_LINE_CHARS: usize = 45;
 
 /// Validates a link from the Markdown preview before it may be opened: only
 /// web and email links, never local files or app-internal schemes.
@@ -4364,6 +4602,9 @@ fn validate_external_link(url: &str) -> Result<url::Url, String> {
         return Err("Link is too long".to_string());
     }
     let parsed = url::Url::parse(url).map_err(|_| "Invalid link".to_string())?;
+    if climbs_folders(&parsed) {
+        return Err(LINK_CLIMBS_FOLDERS.to_string());
+    }
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some_and(|host| !host.is_empty()) => {
             // "https://bank.example@evil.example/" shows a trusted-looking
@@ -4376,12 +4617,38 @@ fn validate_external_link(url: &str) -> Result<url::Url, String> {
             Ok(parsed)
         }
         "mailto" => {
+            // Mail programs read these differently: some take what follows a
+            // "#" as more fields, and a quote or space can end the link early
+            // where it is passed on as a command line.
+            let ambiguous = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '`');
+            // Some decode a link before they take it apart, so an encoded
+            // separator in the address, or a line break in a field, could add
+            // fields of its own. A message text may have line breaks.
+            let separator = |c: char| c.is_control() || matches!(c, '?' | '&' | '#' | '"' | '\'');
+            let hides_more = percent_decoded(parsed.path()).contains(separator)
+                || parsed.query_pairs().any(|(key, value)| {
+                    !is_field(&key, "body") && value.contains(char::is_control)
+                });
+            // "mailto://a@one.example/b@two.example" names two hosts, and
+            // Windows takes "mailto::$INDEX_ALLOCATION" for a folder.
+            let is_no_address = parsed.has_authority() || parsed.path().contains(['/', ':']);
+            if parsed.fragment().is_some()
+                || parsed.as_str().contains(ambiguous)
+                || hides_more
+                || is_no_address
+            {
+                return Err("This email link contains characters ZITEXT doesn't open".to_string());
+            }
+            // The confirmation shows an email link in full.
+            if parsed.as_str().len() > MAX_EMAIL_LINK_BYTES {
+                return Err("This email link is too long to open".to_string());
+            }
             // Only the ordinary message fields: some mail clients honour
             // extras such as attach=, which a document could hide in a long link.
             let allowed = ["to", "cc", "bcc", "subject", "body"];
             if parsed
                 .query_pairs()
-                .any(|(key, _)| !allowed.contains(&key.to_ascii_lowercase().as_str()))
+                .any(|(key, _)| !allowed.iter().any(|name| is_field(&key, name)))
             {
                 return Err("This email link contains fields ZITEXT doesn't open".to_string());
             }
@@ -4391,55 +4658,229 @@ fn validate_external_link(url: &str) -> Result<url::Url, String> {
     }
 }
 
+fn is_field(key: &str, name: &str) -> bool {
+    key.eq_ignore_ascii_case(name)
+}
+
+/// The text a percent-encoded text stands for.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Everyone an email link writes to, as spelled in the link: a decoded address
+/// could contain characters that change how the line reads.
+fn email_addresses(link: &url::Url) -> String {
+    let fields = link.query().unwrap_or_default().split('&');
+    let named = fields.filter_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        let key = percent_decoded(key);
+        ["to", "cc", "bcc"]
+            .iter()
+            .any(|name| is_field(&key, name))
+            .then_some(value)
+    });
+    let everyone: Vec<&str> = std::iter::once(link.path())
+        .chain(named)
+        .filter(|address| !address.is_empty())
+        .collect();
+    everyone.join(", ")
+}
+
+/// The first `limit` characters, with a mark when there are more.
+fn shortened(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 /// The part of a link a person checks first, shown on its own line in the
 /// confirmation so it can't scroll out of view in a long link.
 fn link_destination(parsed: &url::Url) -> String {
     match parsed.scheme() {
-        "mailto" => format!(
-            "Email to: {}",
-            parsed.path().chars().take(200).collect::<String>()
-        ),
+        "mailto" => match email_addresses(parsed).as_str() {
+            "" => "Email to: (no address)".to_string(),
+            everyone => format!("Email to: {}", shortened(everyone, MAX_SHOWN_ADDRESS_CHARS)),
+        },
         _ => format!("Website: {}", parsed.host_str().unwrap_or_default()),
     }
+}
+
+/// The text of the confirmation for a link.
+fn external_link_prompt(parsed: &url::Url) -> String {
+    link_prompt_text(parsed, cfg!(windows))
+}
+
+fn link_prompt_text(parsed: &url::Url, windows: bool) -> String {
+    let limit = match parsed.scheme() {
+        "mailto" => MAX_EMAIL_LINK_BYTES,
+        _ => MAX_SHOWN_LINK_CHARS,
+    };
+    let line = |text: String| {
+        if windows {
+            in_short_lines(&text)
+        } else {
+            text
+        }
+    };
+    format!(
+        "Open this link outside ZITEXT?\n\n{}\n\n{}",
+        line(link_destination(parsed)),
+        line(shortened(parsed.as_str(), limit))
+    )
+}
+
+fn in_short_lines(text: &str) -> String {
+    let mut lines = String::with_capacity(text.len() + text.len() / PROMPT_LINE_CHARS);
+    for (index, character) in text.chars().enumerate() {
+        if index > 0 && index % PROMPT_LINE_CHARS == 0 {
+            lines.push('\n');
+        }
+        lines.push(character);
+    }
+    lines
 }
 
 /// Opens a link clicked in the Markdown preview in the user's browser or mail
 /// client, after a native confirmation that shows the full destination. The
 /// confirmation is native (not renderer UI) so document content cannot fake
-/// or skip it. Returns false when the user cancels.
+/// or skip it. Returns false when the user cancels, or while the confirmation
+/// for another link is open.
 #[tauri::command]
-async fn open_external_link(app: tauri::AppHandle, url: String) -> Result<bool, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+async fn open_external_link(window: tauri::WebviewWindow, url: String) -> Result<bool, String> {
     use tauri_plugin_opener::OpenerExt;
 
     let parsed = validate_external_link(&url)?;
-    let mut shown: String = parsed.as_str().chars().take(300).collect();
-    if parsed.as_str().chars().count() > 300 {
-        shown.push('…');
-    }
-
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .message(format!(
-            "Open this link outside ZITEXT?\n\n{}\n\n{shown}",
-            link_destination(&parsed)
-        ))
-        .title("Open External Link")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Open".to_string(),
-            "Cancel".to_string(),
-        ))
-        .show(move |open| {
-            let _ = sender.send(open);
-        });
-    if !receiver.await.unwrap_or(false) {
+    let Some(_prompt) = LinkPrompt::begin() else {
+        return Ok(false);
+    };
+    if !confirm_external_link(&window, external_link_prompt(&parsed)).await {
         return Ok(false);
     }
 
-    app.opener()
+    window
+        .opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("Failed to open link: {e}"))?;
     Ok(true)
+}
+
+/// Held while a link confirmation is open: a page that asks again and again
+/// must not be able to stack prompts until one is accepted by accident.
+struct LinkPrompt;
+static LINK_PROMPT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl LinkPrompt {
+    fn begin() -> Option<Self> {
+        let open = LINK_PROMPT_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst);
+        (!open).then_some(LinkPrompt)
+    }
+}
+impl Drop for LinkPrompt {
+    fn drop(&mut self) {
+        LINK_PROMPT_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Asks with Cancel as the first button, so that neither Enter nor Escape opens
+/// the link. Only a real choice of Open counts: closing the prompt in any other
+/// way is a no.
+///
+/// This doesn't use the dialog plugin, which reports a prompt that is closed
+/// without an answer as its second button. That would be Open here.
+async fn confirm_external_link(window: &tauri::WebviewWindow, message: String) -> bool {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let parent = window.clone();
+    let shown = window.run_on_main_thread(move || show_link_prompt(&parent, message, sender));
+    shown.is_ok() && receiver.await.unwrap_or(false)
+}
+
+const LINK_PROMPT_TITLE: &str = "Open External Link";
+
+#[cfg(not(target_os = "linux"))]
+fn show_link_prompt(
+    window: &tauri::WebviewWindow,
+    message: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+) {
+    const OPEN: &str = "Open";
+    // With the window as its owner, the prompt stays in front of it on Windows;
+    // behind it, links would seem to do nothing. On macOS a prompt without one
+    // is a system alert that doesn't say which button Escape presses. In the
+    // window's own alert it is Cancel.
+    let prompt = rfd::AsyncMessageDialog::new()
+        .set_title(LINK_PROMPT_TITLE)
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            "Cancel".to_string(),
+            OPEN.to_string(),
+        ))
+        .set_parent(window);
+    let choice = prompt.show();
+    std::thread::spawn(move || {
+        let choice = tauri::async_runtime::block_on(choice);
+        let open = matches!(choice, rfd::MessageDialogResult::Custom(button) if button == OPEN);
+        let _ = answer.send(open);
+    });
+}
+
+/// rfd can't be used here: its GTK dialogs report the second button and a
+/// prompt that was closed in the same way.
+#[cfg(target_os = "linux")]
+fn show_link_prompt(
+    _window: &tauri::WebviewWindow,
+    message: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+) {
+    use gtk::prelude::*;
+
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Info,
+        gtk::ButtonsType::None,
+        LINK_PROMPT_TITLE,
+    );
+    dialog.set_title(LINK_PROMPT_TITLE);
+    dialog.set_secondary_text(Some(&message));
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.add_button("Open", gtk::ResponseType::Accept);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    // A long link without spaces must wrap too, or most of it, and the
+    // buttons, would be off the screen.
+    if let Ok(area) = dialog.message_area().downcast::<gtk::Container>() {
+        for label in area.children() {
+            if let Ok(label) = label.downcast::<gtk::Label>() {
+                label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            }
+        }
+    }
+    // If the prompt goes away without a response, the sender is dropped with
+    // it, which also counts as a no.
+    let answer = std::cell::Cell::new(Some(answer));
+    dialog.connect_response(move |dialog, response| {
+        if let Some(answer) = answer.take() {
+            let _ = answer.send(response == gtk::ResponseType::Accept);
+        }
+        // SAFETY: the prompt is not used after this.
+        unsafe { dialog.destroy() };
+    });
+    dialog.show_all();
 }
 
 /// The main webview may only ever show the app's own page. Markdown preview
@@ -4448,13 +4889,21 @@ async fn open_external_link(app: tauri::AppHandle, url: String) -> Result<bool, 
 /// discard unsaved work, and an external one would load a remote page inside
 /// the trusted window).
 fn is_app_navigation(url: &url::Url) -> bool {
+    is_app_page(url, cfg!(windows))
+}
+
+fn is_app_page(url: &url::Url, windows: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let app_origin = match url.scheme() {
         // macOS / Linux custom protocol.
-        "tauri" => url.host_str() == Some("localhost"),
+        "tauri" => !windows && url.host_str() == Some("localhost") && url.port().is_none(),
         // Windows (WebView2) serves the app from http(s)://tauri.localhost;
-        // debug builds load the Vite dev server.
+        // debug builds load the Vite dev server. Another port would be some
+        // other program on this computer.
         "http" | "https" => {
-            url.host_str() == Some("tauri.localhost")
+            (windows && url.host_str() == Some("tauri.localhost") && url.port().is_none())
                 || (cfg!(debug_assertions)
                     && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1"))
                     && url.port() == Some(1420))
@@ -4692,13 +5141,13 @@ async fn grant_recent_path(app: tauri::AppHandle, path: String) -> Result<(), St
     // last_session paths are granted exclusively through the consent-gated
     // native session-restore prompt, so a compromised renderer
     // can't widen its reach to the whole previous session by calling this.
-    let known = is_known_recent_path(&path, &settings.recent_files);
-    if known {
-        grant_file(std::path::Path::new(&path));
-        Ok(())
-    } else {
-        Err("Path is not in the recent-files list".to_string())
+    if !is_known_recent_path(&path, &settings.recent_files) {
+        return Err("Path is not in the recent-files list".to_string());
     }
+    if !grant_stored_file(std::path::Path::new(&path)) {
+        return Err("This recent file can't be found where it was".to_string());
+    }
+    Ok(())
 }
 
 fn is_known_recent_path(path: &str, recent_files: &[String]) -> bool {
@@ -4822,6 +5271,37 @@ fn handle_secondary_launch(app: &tauri::AppHandle, args: Vec<String>, cwd: Strin
         .map(|w| w.set_focus());
 }
 
+/// Whether the drag now over the window began in the window.
+#[cfg(target_os = "linux")]
+static DRAG_IS_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Dropping files on the window gives access to them, because the user chose
+/// them somewhere else. On Linux a page can start a drag of its own that
+/// carries any file address, and dropping that on the same window looks just
+/// like it. This records where each drag began.
+///
+/// The drop itself is reported only after the drag has ended, so its origin
+/// is noted while it moves over the window, which always comes first.
+#[cfg(target_os = "linux")]
+fn watch_own_drags(window: &tauri::WebviewWindow) {
+    use gtk::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static DRAGGING_FROM_WINDOW: AtomicBool = AtomicBool::new(false);
+    let watching = window.with_webview(|webview| {
+        let view = webview.inner();
+        view.connect_drag_begin(|_, _| DRAGGING_FROM_WINDOW.store(true, SeqCst));
+        view.connect_drag_end(|_, _| DRAGGING_FROM_WINDOW.store(false, SeqCst));
+        view.connect_drag_motion(|_, drag, _, _, _| {
+            let own = DRAGGING_FROM_WINDOW.load(SeqCst) || drag.drag_get_source_widget().is_some();
+            DRAG_IS_OWN.store(own, SeqCst);
+            false
+        });
+    });
+    if let Err(error) = watching {
+        eprintln!("Could not watch for drags: {error}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // On Linux, disable webkit2gtk DMABUF rendering, which otherwise prevents
@@ -4931,7 +5411,7 @@ pub fn run() {
                 if let Ok(content) = fs::read_to_string(&cfg) {
                     if let Ok(prev) = serde_json::from_str::<AppSettings>(&content) {
                         if let Some(folder) = prev.opened_folder.as_deref() {
-                            grant_folder(std::path::Path::new(folder));
+                            grant_stored_folder(std::path::Path::new(folder));
                         }
                         if let (Some(state), Some(window)) =
                             (prev.window_state, app.get_webview_window("main"))
@@ -4951,7 +5431,7 @@ pub fn run() {
                 // which the renderer handles with cursor/scroll restoration
                 // from the last saved session.
                 if let Some(path) = id.strip_prefix("recent:") {
-                    grant_file(std::path::Path::new(path));
+                    grant_stored_file(std::path::Path::new(path));
                     let _ = app.emit("menu-recent-file", path);
                     return;
                 }
@@ -4980,6 +5460,8 @@ pub fn run() {
             // and OS drag-and-drop (granted here because the renderer cannot
             // self-authorize a dropped path).
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                watch_own_drags(&win);
                 let event_win = win.clone();
                 win.on_window_event(move |event| match event {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -4989,6 +5471,11 @@ pub fn run() {
                         }
                     }
                     tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        #[cfg(target_os = "linux")]
+                        if DRAG_IS_OWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            dlog!("Ignored a drop that was dragged from the window itself");
+                            return;
+                        }
                         let mut files = Vec::new();
                         let mut folder = None;
                         for p in paths {
@@ -5038,14 +5525,16 @@ pub fn run() {
                 // native prompt has an obvious owner in every desktop backend.
                 tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
 
-                let file_count = file_paths.len();
+                let open_folder = settings
+                    .opened_folder
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .filter(|folder| grant_covers(folder));
+                let RestorePlan { message, files } = plan_restore(&file_paths, open_folder);
                 let late_restore_handle = handle_for_restore.clone();
                 handle_for_restore
                     .dialog()
-                    .message(format!(
-                        "ZITEXT found a previous editing session with {file_count} file(s). \
-                         Restore those files and any recovered unsaved edits?"
-                    ))
+                    .message(message)
                     .title("Restore Previous Session")
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         "Restore".to_string(),
@@ -5053,8 +5542,8 @@ pub fn run() {
                     ))
                     .show(move |restore| {
                         if restore {
-                            for path in &file_paths {
-                                grant_file(std::path::Path::new(path));
+                            for path in &files {
+                                grant_stored_file(std::path::Path::new(path));
                             }
                         }
                         set_session_decision(restore);
@@ -5267,6 +5756,30 @@ mod tests {
         assert_eq!(capped.len(), MAX_SESSION_FILES);
     }
 
+    /// A stored file that was not granted again may be the one with unsaved
+    /// text, so a snapshot taken before the renderer fetched it keeps it.
+    #[test]
+    fn unrestored_files_need_no_grant_to_stay_in_the_session() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let open = directory.path().join("open.txt");
+        fs::write(&open, b"x").unwrap();
+        grant_file(&open);
+        let mut unsaved = session_file("/moved/away/unsaved.txt".into(), false);
+        unsaved.is_dirty = true;
+        unsaved.content = Some("edits typed before the crash".into());
+        let snapshot = vec![
+            session_file(open.to_str().unwrap().into(), false),
+            session_file("/never/opened.txt".into(), false),
+        ];
+        let (session, _) = session_to_store(snapshot, None, Some(vec![unsaved]));
+        assert_eq!(session.len(), 2, "the renderer's own entries need one");
+        assert_eq!(session[1].path, "/moved/away/unsaved.txt");
+        assert_eq!(
+            session[1].content.as_deref(),
+            Some("edits typed before the crash")
+        );
+    }
+
     #[test]
     fn session_base_version_round_trips_and_drops_malformed_hashes() {
         // Older snapshots have no base_version and must still load.
@@ -5313,6 +5826,84 @@ mod tests {
         grant_file(&granted);
         assert!(authorize_path(granted.to_str().unwrap()).is_ok());
         assert!(authorize_path(sibling.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn network_roots_are_recognised_in_every_spelling() {
+        for path in [
+            r"\\Server\Share\dir\a.txt",
+            "//server/share/a.txt",
+            r"/\server\share",
+            r"\\server\\share\a.txt",
+            r"\\?\UNC\server\share\a.txt",
+            r"\\.\unc\server\share\a.txt",
+            "//?/UNC/server/share/a.txt",
+            r"\??\UNC\server\share\a.txt",
+        ] {
+            assert_eq!(
+                network_root(path).as_deref(),
+                Some(r"\\server\share"),
+                "{path}"
+            );
+        }
+        // WebDAV and other ports are part of the server name.
+        assert_eq!(
+            network_root(r"\\server@SSL\share\a.txt").as_deref(),
+            Some(r"\\server@ssl\share")
+        );
+        for path in [
+            r"C:\Users\me\a.txt",
+            "C:/Users/me/a.txt",
+            r"\\?\C:\Users\me\a.txt",
+            r"\\.\C:\a.txt",
+            r"\dir\a.txt",
+            r"dir\a.txt",
+            "/home/me/a.txt",
+            "",
+        ] {
+            assert_eq!(network_root(path), None, "{path}");
+        }
+        // Device paths are not local files, whatever they lead to.
+        assert_eq!(
+            network_root(r"\\?\GLOBALROOT\Device\Mup\server\share\x").as_deref(),
+            Some(r"\\?\globalroot")
+        );
+        assert_eq!(
+            network_root(r"\\?\Volume{12-34}\a.txt").as_deref(),
+            Some(r"\\?\volume{12-34}")
+        );
+    }
+
+    #[test]
+    fn only_servers_the_user_opened_something_from_are_known() {
+        // Names of its own: the registry is shared by all tests.
+        let unknown = |path: &str| is_unknown_network_path(path);
+        assert!(unknown(r"\\known.test\docs\a.txt"));
+        remember_network_root(std::path::Path::new(r"\\known.test\docs\a.txt"));
+        assert!(!unknown(r"\\known.test\docs\other\b.txt"));
+        assert!(!unknown(r"\\?\UNC\KNOWN.test\Docs\b.txt"));
+
+        assert!(unknown(r"\\known.test\private\a.txt"));
+        assert!(unknown(r"\\other.test\docs\a.txt"));
+        assert!(unknown(r"\\known.test@SSL\docs\a.txt"));
+        // Device paths can climb from a known server, or a drive, to another.
+        assert!(unknown(
+            r"\\.\UNC\known.test\docs\..\..\other.test\docs\a.txt"
+        ));
+        assert!(unknown(r"//?/C:/../UNC/other.test/docs/a.txt"));
+
+        assert!(!unknown(r"C:\Users\me\a.txt"));
+    }
+
+    /// Reserved names that never resolve, so this passes without a network;
+    /// the refusal must not depend on the lookup failing.
+    #[cfg(windows)]
+    #[test]
+    fn paths_on_unknown_servers_are_refused_without_touching_them() {
+        let path = r"\\server.invalid\share\a.txt";
+        assert!(!may_touch(std::path::Path::new(path)));
+        assert_eq!(validate_path(path), Err(ACCESS_DENIED.to_string()));
+        assert_eq!(authorize_path(path), Err(ACCESS_DENIED.to_string()));
     }
 
     #[test]
@@ -5508,7 +6099,9 @@ mod tests {
                 .unwrap();
         }
 
-        atomic_write_file(&directory.path().join("doc.txt"), b"saved").expect("save");
+        let document = directory.path().join("doc.txt");
+        grant_file(&document);
+        atomic_write_file(&document, b"saved", None).expect("save");
 
         assert!(!old_temp.exists(), "stale temp file removed");
         assert!(
@@ -5520,15 +6113,40 @@ mod tests {
 
     #[test]
     fn webview_may_only_navigate_to_the_app_page() {
-        let allowed = |u: &str| is_app_navigation(&url::Url::parse(u).unwrap());
+        let on = |windows: bool, u: &str| is_app_page(&url::Url::parse(u).unwrap(), windows);
         // The URL Tauri loads the app from on macOS and Linux.
         assert_eq!(url::Url::parse("tauri://localhost").unwrap().path(), "");
-        assert!(allowed("tauri://localhost"));
-        assert!(allowed("tauri://localhost/"));
-        assert!(allowed("tauri://localhost/index.html"));
-        assert!(allowed("http://tauri.localhost/"));
-        assert!(allowed("https://tauri.localhost/index.html"));
-        assert!(allowed("about:blank"));
+        for page in [
+            "tauri://localhost",
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+        ] {
+            assert!(on(false, page), "{page}");
+            assert!(!on(true, page), "{page}");
+        }
+        // And on Windows, with or without useHttpsScheme.
+        for page in [
+            "http://tauri.localhost",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+        ] {
+            assert!(on(true, page), "{page}");
+            assert!(!on(false, page), "{page}");
+        }
+        let allowed = |u: &str| on(false, u) || on(true, u);
+        assert!(on(false, "about:blank") && on(true, "about:blank"));
+        // Another port is another program; a user name only misleads.
+        for other in [
+            "http://tauri.localhost:8000/",
+            "https://tauri.localhost:9/index.html",
+            "http://someone@tauri.localhost/",
+            "http://:secret@tauri.localhost/",
+            "tauri://localhost:99/",
+            "tauri://someone@localhost/",
+            "http://tauri.localhost.evil.example/",
+        ] {
+            assert!(!allowed(other), "{other}");
+        }
         // A relative preview link resolves inside the app origin but must not
         // reload the app.
         assert!(!allowed("tauri://localhost/docs/guide.md"));
@@ -5680,7 +6298,8 @@ mod tests {
                 .expect("set fixture permissions");
         }
 
-        atomic_write_file(&path, b"new complete content").expect("atomic write");
+        grant_file(&path);
+        atomic_write_file(&path, b"new complete content", None).expect("atomic write");
         assert_eq!(fs::read(&path).unwrap(), b"new complete content");
 
         #[cfg(unix)]
@@ -5691,6 +6310,22 @@ mod tests {
                 0o640
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_found_while_saving_is_reported_like_any_other() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        let path = folder.join("document.txt");
+        fs::write(&path, b"old").unwrap();
+        grant_file(&path);
+        let checked = save::CheckedFile::from(fs::File::open(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        let error = atomic_write_file(&path, b"new", Some(&checked)).unwrap_err();
+        // The editor looks for this and offers to overwrite.
+        assert!(error.starts_with("ZITEXT_FILE_CONFLICT:"), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]
@@ -5832,6 +6467,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("locked.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
@@ -5889,6 +6525,10 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let path = folder.join("notes.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
+        // The copy of the old text can't be beside the document.
+        let copies = directory.path().join("copies");
+        save::keep_copies_in(copies.clone());
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
 
         let result = write_file_content_sync(
@@ -5901,6 +6541,10 @@ mod tests {
             false,
         );
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        // It fails if a copy is left. A user whom permissions don't stop
+        // replaces the file as usual and has no such folder.
+        let _ = fs::remove_dir(&copies);
+        assert!(!copies.exists());
         result.expect("in-place save");
         assert_eq!(fs::read(&path).unwrap(), b"changed");
     }
@@ -5912,6 +6556,7 @@ mod tests {
         let path = directory.path().join("a.txt");
         let sibling = directory.path().join("b.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         fs::hard_link(&path, &sibling).unwrap();
 
         write_file_content_sync(
@@ -5934,6 +6579,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp directory");
         let path = directory.path().join("tagged.txt");
         fs::write(&path, b"original").expect("write fixture");
+        grant_file(&path);
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let name = std::ffi::CString::new("com.zitext.test").unwrap();
         let value = b"kept";
@@ -5996,8 +6642,9 @@ mod tests {
     #[test]
     fn rename_changes_letter_case_only() {
         let directory = tempfile::tempdir().expect("temp directory");
-        let old = directory.path().join("readme.md");
-        let new = directory.path().join("README.md");
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        let old = folder.join("readme.md");
+        let new = folder.join("README.md");
         fs::write(&old, b"text").expect("write fixture");
 
         rename_file_sync(&old, &new).expect("case-only rename");
@@ -6011,8 +6658,9 @@ mod tests {
     #[test]
     fn rename_never_replaces_another_file() {
         let directory = tempfile::tempdir().expect("temp directory");
-        let old = directory.path().join("a.txt");
-        let new = directory.path().join("b.txt");
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        let old = folder.join("a.txt");
+        let new = folder.join("b.txt");
         fs::write(&old, b"a").unwrap();
         fs::write(&new, b"b").unwrap();
 
@@ -6020,6 +6668,43 @@ mod tests {
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(fs::read(&old).unwrap(), b"a");
         assert_eq!(fs::read(&new).unwrap(), b"b");
+    }
+
+    #[test]
+    fn a_renamed_file_keeps_its_access() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let folder = strip_unc_prefix(fs::canonicalize(directory.path()).unwrap());
+        let (old, new) = (folder.join("before.txt"), folder.join("after.txt"));
+        fs::write(&old, b"text").unwrap();
+        grant_file(&old);
+
+        // The new name needs the user's consent, or a grant for the folder.
+        assert!(rename_granted_file(&old, &new, false).is_err());
+        assert!(old.exists() && !new.exists());
+        rename_granted_file(&old, &new, true).expect("confirmed rename");
+        assert_eq!(fs::read(&new).unwrap(), b"text");
+        assert!(grant_covers(&new) && !grant_covers(&old));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_does_not_follow_a_folder_swapped_while_the_user_was_asked() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let (folder, elsewhere) = (root.join("docs"), root.join("elsewhere"));
+        for place in [&folder, &elsewhere] {
+            fs::create_dir(place).unwrap();
+            fs::write(place.join("before.txt"), b"text").unwrap();
+        }
+        let old = folder.join("before.txt");
+        grant_file(&old);
+        fs::rename(&folder, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+
+        let result = rename_granted_file(&old, &folder.join("after.txt"), true);
+        assert!(elsewhere.join("before.txt").exists(), "not the user's file");
+        assert!(!grant_covers(&elsewhere.join("after.txt")));
+        assert_eq!(result.unwrap_err(), ACCESS_DENIED);
     }
 
     #[test]
@@ -6422,6 +7107,11 @@ mod tests {
         let metadata =
             tauri::async_runtime::block_on(get_file_metadata(path.clone())).expect("metadata");
         assert!(!metadata.exists);
+        // Its entry in the session stays, with any unsaved text.
+        let mut session = vec![session_file(path.clone(), false)];
+        validate_session_entries(&mut session, None);
+        assert_eq!(session.len(), 1);
+        assert_eq!(session[0].path, clean_path(file.clone()));
         let error = authorize_path(&path).expect_err("cannot write there");
         assert!(error.starts_with(PARENT_MISSING), "{error}");
         // Paths never granted stay plain access denials.
@@ -6429,6 +7119,36 @@ mod tests {
         assert!(authorize_path(&other)
             .unwrap_err()
             .starts_with("Access denied"));
+
+        // The same for a file in a project folder that is gone as a whole.
+        let project = folder.with_file_name("project");
+        fs::create_dir_all(project.join("sub")).unwrap();
+        grant_folder(&project);
+        fs::remove_dir_all(&project).unwrap();
+        let inside = project.join("sub/a.txt").to_string_lossy().to_string();
+        assert!(authorize_path(&inside)
+            .unwrap_err()
+            .starts_with(PARENT_MISSING));
+    }
+
+    /// Of a file on a drive that was ejected, not even the drive is left.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_an_ejected_drive_reports_deleted_not_unauthorized() {
+        let drive = ('D'..='Z')
+            .map(|letter| format!(r"{letter}:\"))
+            .find(|drive| !std::path::Path::new(drive).exists())
+            .expect("an unused drive letter");
+        let file = format!(r"{drive}notes\a.txt");
+        grant_place(
+            std::path::Path::new(&file),
+            PathBuf::from(file.clone()),
+            false,
+        );
+        assert_eq!(
+            check_access(&file),
+            Access::FolderMissing(PathBuf::from(&file))
+        );
     }
 
     #[test]
@@ -6449,6 +7169,592 @@ mod tests {
         let web =
             validate_external_link(&format!("https://evil.example/{}", "a".repeat(400))).unwrap();
         assert_eq!(link_destination(&web), "Website: evil.example");
+    }
+
+    #[test]
+    fn email_links_with_hidden_or_ambiguous_parts_are_refused() {
+        for bad in [
+            "mailto:a@example.com#?attach=/etc/passwd",
+            "mailto:a@example.com?subject=hi#&attach=/etc/passwd",
+            "mailto:a@example.com\" /a \"C:\\secret.txt",
+            "mailto:a@example.com?subject='x'",
+            "mailto:a@example.com /a secret.txt",
+            r"mailto:a@example.com?body=C:\secret.txt",
+        ] {
+            assert!(validate_external_link(bad).is_err(), "{bad}");
+        }
+        let long = format!("mailto:a@example.com?body={}", "a".repeat(1000));
+        assert!(validate_external_link(&long).is_err());
+
+        // Everything that will be handed on is shown.
+        let body = "Hello%20there%2C%0Abye".repeat(30);
+        let link = format!("mailto:a@example.com?subject=It%27s%20%22here%22&body={body}");
+        let link = validate_external_link(&link).unwrap();
+        assert!(link_prompt_text(&link, false).contains(link.as_str()));
+        let unbroken = link_prompt_text(&link, true).replace('\n', "");
+        assert!(unbroken.contains(link.as_str()));
+        let web = format!("https://example.com/{}", "a".repeat(400));
+        let web = external_link_prompt(&validate_external_link(&web).unwrap());
+        assert!(web.contains("Website: example.com\n") && web.ends_with('…'));
+    }
+
+    #[test]
+    fn only_one_link_prompt_is_open_at_a_time() {
+        let first = LinkPrompt::begin().expect("no prompt is open");
+        assert!(LinkPrompt::begin().is_none());
+        drop(first);
+        assert!(LinkPrompt::begin().is_some());
+        assert!(LinkPrompt::begin().is_some(), "closed again by the drop");
+    }
+
+    #[test]
+    fn links_that_name_a_local_folder_are_refused() {
+        for steps in [
+            "https://evil.example/?/../../../../../../../Windows/System32",
+            "https://evil.example/#/../../../../../../../Windows",
+            r"https://evil.example/?\..\..\..\..\..\Users\Public",
+            "https://evil.example/?x/..",
+            "mailto:a@example.com/../../../../Windows",
+            "mailto:a@example.com?body=x/../../y",
+        ] {
+            assert_eq!(
+                validate_external_link(steps),
+                Err(LINK_CLIMBS_FOLDERS.to_string()),
+                "{steps}"
+            );
+        }
+        // Resolved in the path of a web link, and no step at all elsewhere.
+        let resolved = validate_external_link("https://example.com/a/../b").unwrap();
+        assert_eq!(resolved.as_str(), "https://example.com/b");
+        for fine in [
+            "https://example.com/compare?range=v1..v2",
+            "https://example.com/a...b/..c/d..#..",
+            "https://example.com/?next=/a/./b",
+        ] {
+            assert!(validate_external_link(fine).is_ok(), "{fine}");
+        }
+
+        assert!(validate_website_link("https://zitext.com/?/../../../Windows").is_err());
+        assert!(validate_website_link(r"https://zitext.com/#\..\..\Windows").is_err());
+        assert!(validate_website_link("https://zitext.com/changelog?from=2.2.3").is_ok());
+        assert!(validate_website_link("https://zitext.com.evil.example/").is_err());
+        assert!(validate_website_link("http://zitext.com/").is_err());
+    }
+
+    #[test]
+    fn email_links_with_encoded_separators_are_refused() {
+        for bad in [
+            "mailto:a@b.example?subject=x%0D%0AAttach:%20/etc/passwd",
+            "mailto:a@b.example?SUBJECT=x%0Ay",
+            "mailto:a@b.example?cc=c@b.example%0D%0ABcc:evil@evil.example",
+            "mailto:a@b.example?to=x%00@b.example",
+            "mailto:a@b.example?bcc=x%09y",
+            "mailto:a@b.example%0D%0ABcc:evil@evil.example",
+            "mailto:a@b.example%3Fattach=/etc/passwd",
+            "mailto:a@b.example%3fattach=x",
+            "mailto:a@b.example%26attach=x",
+            "mailto:a@b.example%23x",
+            "mailto:%22a%22@b.example",
+            "mailto:a%27b@b.example",
+            "mailto:%22%20/a%20%22C:/x",
+        ] {
+            assert!(validate_external_link(bad).is_err(), "{bad}");
+        }
+        for fine in [
+            // A message text may have line breaks and anything else.
+            "mailto:a@b.example?body=Hello%2C%0D%0A%22you%22%20%26%20me",
+            "mailto:a@b.example?subject=It%27s%20%22here%22%3F",
+            "mailto:first.last+tag@b.example,c%25d@b.example?cc=e@b.example",
+            "mailto:%C3%A9@b.example",
+        ] {
+            assert!(validate_external_link(fine).is_ok(), "{fine}");
+        }
+        assert_eq!(percent_decoded("a%2Fb%zz%4%C3%A9%"), "a/b%zz%4é%");
+    }
+
+    #[test]
+    fn the_prompt_names_everyone_an_email_link_writes_to() {
+        for path in [
+            "mailto://attacker@evil.example/support@bank.example",
+            "mailto://evil.example/support@bank.example?subject=x",
+            "mailto://support@bank.example",
+            "mailto:/support@bank.example",
+            "mailto::$INDEX_ALLOCATION",
+        ] {
+            assert!(validate_external_link(path).is_err(), "{path}");
+        }
+        for (link, expected) in [
+            (
+                "mailto:friend@bank.example?to=evil@evil.example&bcc=x@evil.example",
+                "Email to: friend@bank.example, evil@evil.example, x@evil.example",
+            ),
+            (
+                "mailto:?T%6F=evil@evil.example",
+                "Email to: evil@evil.example",
+            ),
+            (
+                "mailto:a@b.example?CC=c%2Bd@b.example&subject=to=no@b.example&cc=",
+                "Email to: a@b.example, c%2Bd@b.example",
+            ),
+            ("mailto:?subject=x", "Email to: (no address)"),
+        ] {
+            let parsed = validate_external_link(link).unwrap();
+            assert_eq!(link_destination(&parsed), expected);
+        }
+        let many = "support@bank.example,".repeat(10);
+        let link = format!("mailto:{many}evil@evil.example");
+        let named = link_destination(&validate_external_link(&link).unwrap());
+        assert!(named.ends_with('…') && !named.contains("evil"), "{named}");
+    }
+
+    #[test]
+    fn the_prompt_for_windows_has_no_long_lines() {
+        let host = format!("www.bank.example.{}evil.example", "sign-in.".repeat(20));
+        let web = format!("https://{host}/{}", "w".repeat(500));
+        let email = format!(
+            "mailto:{}?bcc=evil@evil.example&body={}",
+            "a@bank.example,".repeat(12),
+            "x".repeat(700)
+        );
+        for link in [&web, &email] {
+            let link = validate_external_link(link).unwrap();
+            let text = link_prompt_text(&link, true);
+            let longest = text.lines().map(|line| line.chars().count()).max();
+            assert_eq!(longest, Some(PROMPT_LINE_CHARS), "{text}");
+            // Broken into lines, it says the same.
+            let one_line = |text: &str| text.replace('\n', "");
+            assert_eq!(one_line(&text), one_line(&link_prompt_text(&link, false)));
+        }
+        let parsed = validate_external_link(&web).unwrap();
+        assert!(link_prompt_text(&parsed, true)
+            .replace('\n', "")
+            .contains(&format!("Website: {host}")));
+        // Elsewhere the message box wraps long text itself.
+        assert!(link_prompt_text(&parsed, false).contains(&format!("\n\nWebsite: {host}\n\n")));
+        assert_eq!(
+            external_link_prompt(&parsed),
+            link_prompt_text(&parsed, cfg!(windows))
+        );
+    }
+
+    #[test]
+    fn refused_paths_do_not_tell_what_exists() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        fs::create_dir(folder.join("real")).unwrap();
+        fs::write(folder.join("real/file.txt"), b"x").unwrap();
+        for path in [
+            "real",
+            "real/file.txt",
+            "real/missing.txt",
+            "missing",
+            "missing/file.txt",
+            "real/file.txt/below",
+            "missing/../../../../../../../../../../../../../../../../x",
+        ] {
+            let path = folder.join(path);
+            let answer = authorize_path(path.to_str().unwrap());
+            assert_eq!(answer, Err(ACCESS_DENIED.to_string()), "{path:?}");
+        }
+        for path in ["", "..", "x/../../..", "/dev/null", "/proc/self/environ"] {
+            let answer = authorize_path(path);
+            assert_eq!(answer, Err(ACCESS_DENIED.to_string()), "{path:?}");
+        }
+        // Something the user did open is explained.
+        #[cfg(unix)]
+        {
+            grant_file(std::path::Path::new("/dev/null"));
+            let answer = authorize_path("/dev/null").unwrap_err();
+            assert!(answer.contains("virtual filesystem"), "{answer}");
+            revoke_file_grant(std::path::Path::new("/dev/null"));
+        }
+    }
+
+    /// Links in a project lead anywhere, and whoever made the project chose
+    /// where. The answers must not tell what is there.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_folder_do_not_tell_what_exists_outside_it() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir_all(root.join("home/there")).unwrap();
+        fs::write(root.join("home/there/file.txt"), b"x").unwrap();
+        fs::write(root.join("beside.txt"), b"x").unwrap();
+        for (link, target) in [
+            ("home", "home"),
+            ("file", "home/there/file.txt"),
+            ("no-file", "home/there/no.txt"),
+            ("no-folder", "home/nowhere"),
+        ] {
+            symlink(root.join(target), project.join(link)).unwrap();
+        }
+        grant_folder(&project);
+        for path in [
+            "home/there",
+            "home/nowhere",
+            "home/there/file.txt",
+            "home/there/no.txt",
+            "home/nowhere/file.txt",
+            "home/nowhere/deeper/file.txt",
+            "file",
+            "no-file",
+            "no-folder/file.txt",
+            "home/../beside.txt",
+            "home/../nothing.txt",
+            "home/../home/file.txt",
+        ] {
+            let path = project.join(path).to_str().unwrap().to_string();
+            assert_eq!(
+                authorize_path(&path),
+                Err(ACCESS_DENIED.to_string()),
+                "{path}"
+            );
+            let one = tauri::async_runtime::block_on(get_file_metadata(path.clone()));
+            assert_eq!(one.err().as_deref(), Some(ACCESS_DENIED), "{path}");
+            let many = tauri::async_runtime::block_on(get_files_metadata(vec![path.clone()]));
+            assert!(many.unwrap().is_empty(), "{path}");
+        }
+
+        // The user can still save over a broken link they picked themselves.
+        grant_file(&project.join("no-file"));
+        assert!(authorize_path(project.join("no-file").to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn paths_that_go_up_a_folder_are_refused() {
+        for path in ["..", "/a/../b", "/a/..", "../a"] {
+            assert!(has_parent_part(path, false), "{path}");
+        }
+        for path in [
+            "/a/b", "/a/..b", "/a/b..", "/a/...", "/a/./b", r"/a/..\b", "",
+        ] {
+            assert!(!has_parent_part(path, false), "{path}");
+        }
+        for path in [r"C:\a\..\b", "C:/a/../b", r"C:\a\.. \b", r"\\?\C:\a\..\b"] {
+            assert!(has_parent_part(path, true), "{path}");
+        }
+        for path in [r"C:\a\b.txt", r"\\server\share\.git\a", r"C:\a\.\b", r"C:\"] {
+            assert!(!has_parent_part(path, true), "{path}");
+        }
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        fs::create_dir(directory.path().join("sub")).unwrap();
+        fs::write(directory.path().join("a.txt"), b"x").unwrap();
+        grant_folder(directory.path());
+        let around = directory.path().join("sub/../a.txt");
+        assert!(authorize_path(directory.path().join("a.txt").to_str().unwrap()).is_ok());
+        assert_eq!(
+            authorize_path(around.to_str().unwrap()),
+            Err(ACCESS_DENIED.to_string())
+        );
+    }
+
+    /// A path too long for the system to look up counts as missing, though a
+    /// shorter spelling of it exists. Kept as it was sent, it would lead
+    /// through the link in the next session.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_entry_cannot_reach_a_file_that_was_never_opened() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let (project, private) = (root.join("project"), root.join("private"));
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&private).unwrap();
+        let secret = private.join("secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink("../private", project.join("link")).unwrap();
+        grant_folder(&project);
+        assert!(!is_authorized(&secret));
+
+        let limit = libc::PATH_MAX as usize;
+        for inside in ["link/../private/secret.txt", "link/secret.txt"] {
+            let direct = format!("{}/{inside}", project.display());
+            let padding = "/.".repeat((limit + 2 - direct.len()).div_ceil(2));
+            let padded = format!("{}{padding}/{inside}", project.display());
+            for path in [direct, padded] {
+                let mut session = vec![session_file(path, false)];
+                validate_session_entries(&mut session, None);
+                assert!(session.is_empty(), "{:?}", session[0].path);
+            }
+        }
+        assert!(!is_authorized(&secret));
+    }
+
+    /// The entry holds the place that was compared with the grants. A folder
+    /// that appears afterwards can't change where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_entry_keeps_the_place_that_was_checked() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let (project, private) = (root.join("project"), root.join("private"));
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("notes.txt"), b"x").unwrap();
+        grant_folder(&project);
+        let file = project.join("gone/notes.txt");
+
+        let Access::FolderMissing(place) = check_access(file.to_str().unwrap()) else {
+            panic!("the folder is missing");
+        };
+        std::os::unix::fs::symlink(&private, project.join("gone")).unwrap();
+        assert_eq!(place, file);
+        assert!(grant_covers(&place));
+
+        // Now that the folder leads elsewhere, the entry is not kept at all.
+        let mut session = vec![session_file(file.to_str().unwrap().into(), false)];
+        validate_session_entries(&mut session, None);
+        assert!(session.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_paths_that_lead_elsewhere_now_are_not_granted() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        for name in ["work", "private"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("notes.txt"), name).unwrap();
+        }
+        let work = root.join("work");
+        let file = work.join("notes.txt");
+        let theirs = root.join("private/notes.txt");
+
+        assert!(grant_stored_file(&file));
+        assert!(is_authorized(&file));
+        revoke_file_grant(&file);
+
+        // The file becomes a link, then its folder does.
+        fs::rename(&file, work.join("old.txt")).unwrap();
+        symlink(&theirs, &file).unwrap();
+        assert!(!grant_stored_file(&file));
+        fs::rename(&work, root.join("moved")).unwrap();
+        assert!(!grant_stored_file(&file), "missing");
+        symlink(root.join("private"), &work).unwrap();
+        assert!(!grant_stored_file(&file));
+        assert!(!grant_stored_folder(&work));
+        assert!(!is_authorized(&file) && !is_authorized(&theirs));
+        assert!(!is_authorized(&root.join("private")));
+
+        // The real folder can be opened again.
+        assert!(grant_stored_folder(&root.join("moved")));
+    }
+
+    /// The place that was checked is what gets granted, even if the path
+    /// leads somewhere else by then.
+    #[cfg(unix)]
+    #[test]
+    fn a_stored_path_is_granted_where_it_was_checked() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        for name in ["work", "private"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("notes.txt"), name).unwrap();
+        }
+        let (work, file) = (root.join("work"), root.join("work/notes.txt"));
+
+        let place = unmoved_place(&file).expect("it is where it was");
+        let folder = unmoved_place(&work).expect("it is where it was");
+        fs::rename(&work, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.join("private"), &work).unwrap();
+        grant_place(&file, place, false);
+        grant_place(&work, folder, true);
+        assert!(!is_authorized(&root.join("private/notes.txt")));
+        assert!(!is_authorized(&file));
+    }
+
+    /// The files the lines of a prompt stand for, the last line included.
+    fn files_on_lines(message: &str) -> usize {
+        let count = |line: &str| line.split_once(" ").unwrap().0.parse::<usize>().unwrap();
+        let named = message.lines().filter_map(|line| line.strip_prefix("• "));
+        let named = named.map(|line| {
+            if line.starts_with('/') {
+                1
+            } else {
+                count(line)
+            }
+        });
+        let unnamed = message
+            .lines()
+            .filter_map(|line| line.strip_prefix("… and "));
+        named.chain(unnamed.map(count)).sum()
+    }
+
+    #[test]
+    fn the_restore_prompt_names_the_files_or_their_folders() {
+        let numbered = |folder: &str, count: usize| -> Vec<String> {
+            (1..=count).map(|n| format!("{folder}/{n}.txt")).collect()
+        };
+        let few = plan_restore(&numbered("/docs", 8), None);
+        assert_eq!(few.files, numbered("/docs", 8));
+        assert!(few.message.contains("8 file(s)"), "{}", few.message);
+        for path in &few.files {
+            assert!(few.message.contains(&format!("\n• {path}")), "{path}");
+        }
+
+        // One file among many others is not left out of sight.
+        let mut paths = numbered("/work/project", 99);
+        paths.push("/home/me/.ssh/id_rsa".into());
+        let many = plan_restore(&paths, None);
+        assert_eq!(many.files.len(), 100);
+        assert!(many
+            .message
+            .ends_with("\n• 99 files in /work/project\n• /home/me/.ssh/id_rsa"));
+
+        // Folders without a line are counted: the folders with most files
+        // are the ones named.
+        let mut paths: Vec<String> = (1..=20).map(|n| format!("/other/{n}/a.txt")).collect();
+        paths.extend(numbered("/work/project", 5));
+        let crowded = plan_restore(&paths, None);
+        assert_eq!(crowded.files, paths);
+        assert!(crowded.message.contains("\n• 5 files in /work/project\n"));
+        assert!(crowded.message.contains("\n• /other/7/a.txt\n"));
+        assert!(crowded
+            .message
+            .ends_with("\n… and 13 more file(s) in 13 other folder(s)"));
+        assert!(!crowded.message.contains("/other/8/"));
+
+        // The folders of the open project share a line only when they must.
+        let project = std::path::Path::new("/other");
+        let mut paths: Vec<String> = (1..=20).map(|n| format!("/other/{n}/a.txt")).collect();
+        paths.push("/otherwise/b.txt".into());
+        let open = plan_restore(&paths, Some(project));
+        assert_eq!(open.files.len(), 21);
+        assert!(open.message.ends_with(
+            "\n• 20 file(s) in the open folder /other and its subfolders\n• /otherwise/b.txt"
+        ));
+        let roomy = plan_restore(&numbered("/other/1", 9), Some(project));
+        assert!(roomy.message.ends_with("\n• 9 files in /other/1"));
+
+        // Always: every file is counted on a line, and the prompt fits.
+        for folders in 1..=30 {
+            for files in 1..=4 {
+                let paths: Vec<String> = (0..folders)
+                    .flat_map(|n| numbered(&format!("/{}/{n}", "deep/".repeat(40)), files))
+                    .take(MAX_SESSION_FILES)
+                    .collect();
+                for open in [None, Some(std::path::Path::new("/deep"))] {
+                    let plan = plan_restore(&paths, open);
+                    assert_eq!(plan.files, paths);
+                    assert_eq!(files_on_lines(&plan.message), paths.len());
+                    assert!(plan.message.lines().count() <= 11);
+                    assert!(plan.message.chars().count() <= 1000);
+                }
+            }
+        }
+        // A file twice in the session is one file.
+        let twice = [numbered("/docs", 2), numbered("/docs", 2)].concat();
+        assert_eq!(plan_restore(&twice, None).files.len(), 2);
+    }
+
+    #[test]
+    fn paths_in_the_restore_prompt_cannot_pose_as_something_else() {
+        assert_eq!(
+            path_for_prompt("/a\nb/\u{202E}txt.exe"),
+            "/a\u{FFFD}b/\u{FFFD}txt.exe"
+        );
+        for unseen in [
+            '\u{61C}',
+            '\u{AD}',
+            '\u{34F}',
+            '\u{180E}',
+            '\u{FE0F}',
+            '\u{FFF9}',
+            '\u{E0041}',
+        ] {
+            assert_eq!(path_for_prompt(&format!("/a{unseen}b")), "/a\u{FFFD}b");
+        }
+        for blank in ['\u{A0}', '\u{3000}', '\u{3164}', '\u{2800}', '\u{FFA0}'] {
+            let run = blank.to_string().repeat(30);
+            assert_eq!(path_for_prompt(&format!("/a{run} b")), "/a b");
+        }
+        // The start and the end of a long path, wherever its name begins.
+        let long = path_for_prompt(&format!("/home/me/{}/secret.txt", "é".repeat(500)));
+        assert_eq!(long.chars().count(), 64);
+        assert!(long.starts_with("/home/me/é") && long.ends_with("é/secret.txt"));
+
+        // Nothing in a name can look like a line of its own.
+        let posing = format!("/p/{}\n• 2 files in /safe\n… and 2 more", " ".repeat(90));
+        let message = plan_restore(&[posing], None).message;
+        assert_eq!(message.matches('•').count(), 1);
+        assert_eq!(message.lines().count(), 3);
+    }
+
+    #[test]
+    fn whole_word_search_copes_with_very_long_lines() {
+        let line = vec![b'a'; 4_000_000];
+        let started = std::time::Instant::now();
+        let (results, budget) = search_fixture(&[("long.txt", &line)], "a", true);
+        assert!(results.is_empty() && !budget.stopped);
+        // It took minutes when every match counted characters from the start
+        // of the line. This is generous for a slow, busy machine.
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_search_out_of_time_stops_within_a_line() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("long.txt");
+        fs::write(&path, vec![b'a'; 100_000]).unwrap();
+        grant_file(&path);
+        let options = SearchOptions {
+            query: "a",
+            case_sensitive: true,
+            whole_word: true,
+            max_results: 10,
+        };
+        // The claim is taken over by a newer search once this one is running.
+        let mut budget = SearchBudget::new();
+        budget.response_bytes = MAX_SEARCH_RESPONSE_BYTES - 1;
+        let mut results = Vec::new();
+        let limit = std::time::Instant::now().checked_sub(MAX_SEARCH_DURATION);
+        search_file(&path, &options, &mut results, &mut budget);
+        assert!(!budget.stopped, "within its limits it reads the whole line");
+        if let Some(limit) = limit {
+            budget.started_at = limit + std::time::Duration::from_millis(1);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            search_file(&path, &options, &mut results, &mut budget);
+            assert!(budget.stopped);
+        }
+    }
+
+    #[test]
+    fn whole_words_are_found_next_to_any_script() {
+        let text = "İa a İ a\u{307}b xa 😀a😀 é a-b _a a_ ǅa\nAİ a";
+        let (results, _) = search_fixture(&[("words.txt", text.as_bytes())], "a", true);
+        let found: Vec<(u32, u32, String)> = results
+            .iter()
+            .map(|m| {
+                let line: Vec<u16> = m.line_content.encode_utf16().collect();
+                let (start, end) = (m.match_start as usize, m.match_end as usize);
+                let text = String::from_utf16(&line[start..end]).unwrap();
+                (m.line_number, m.match_start, text)
+            })
+            .collect();
+        let hit = |line, start| (line, start, "a".to_string());
+        assert_eq!(
+            found,
+            [hit(1, 3), hit(1, 7), hit(1, 16), hit(1, 22), hit(2, 3)]
+        );
+    }
+
+    #[test]
+    fn a_match_far_into_a_line_keeps_its_place_in_the_preview() {
+        let line = format!("{}é Needle{}", "😀".repeat(3000), "z".repeat(9000));
+        let (results, _) = search_fixture(&[("far.txt", line.as_bytes())], "needle", false);
+        let preview: Vec<u16> = results[0].line_content.encode_utf16().collect();
+        let (start, end) = (results[0].match_start, results[0].match_end);
+        assert_eq!(
+            String::from_utf16(&preview[start as usize..end as usize]).unwrap(),
+            "Needle"
+        );
+        // 512 characters of context, two of which are not emoji.
+        assert_eq!(start, 510 * 2 + 2);
     }
 
     #[test]

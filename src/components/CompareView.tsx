@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { editor, IDisposable } from 'monaco-editor';
 import monaco from '../monaco-config';
-import { getModelForTab, modelUriForTab } from '../utils/editorModels';
+import { getModelForTab, modelUriForTab, syncKeptModel } from '../utils/editorModels';
 import { initialModelText } from '../utils/initialModelText';
 import { computeDiff, DEFAULT_DIFF_OPTIONS, mergeEdit, type DiffOptions, type DiffRegion, type DiffResult } from '../utils/textDiff';
 import { alignmentZones, anchorLine, changeAtOrAfter, changeSummary } from '../utils/compareLayout';
@@ -67,7 +67,10 @@ function sideReadOnly(side: ResolvedSide): boolean {
 function acquireModel(viewId: string, which: Side, side: ResolvedSide): { model: editor.ITextModel; owned: boolean } {
     if (side.kind === 'tab') {
         const existing = getModelForTab(side.tabId);
-        if (existing && !existing.isDisposed()) return { model: existing, owned: false };
+        if (existing && !existing.isDisposed()) {
+            syncKeptModel(existing, side.content);
+            return { model: existing, owned: false };
+        }
         const model = monaco.editor.createModel(initialModelText(side.content), side.language, monaco.Uri.parse(modelUriForTab(side.tabId)));
         return { model, owned: false };
     }
@@ -190,6 +193,9 @@ export function CompareView({
         if (!rightHost.current || !leftModel || !rightModel) return;
         const common: editor.IStandaloneEditorConstructionOptions = {
             automaticLayout: true,
+            // A link's hover is trusted markdown built from the text, so crafted
+            // text could put a clickable command in it.
+            links: false,
             minimap: { enabled: false },
             scrollBeyondLastLine: false,
             wordWrap: 'off', // filler alignment needs one row per line

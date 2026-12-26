@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import 'github-markdown-css/github-markdown.css';
 import { classifyPreviewLink, headingSlug } from '../utils/previewLinks';
+import { HeavyTaskTimeout, runHeavyTaskOffThread } from '../utils/heavyTasks';
+import { PREVIEW_TOO_COMPLEX } from '../utils/previewLimits';
 import { errorService } from '../services/ErrorService';
 
 // Only Markdown's own code-block language hint survives as a class. Arbitrary
@@ -31,9 +32,14 @@ interface MarkdownPreviewProps {
 
 /** Above this size the preview waits longer before re-rendering. */
 const LARGE_PREVIEW_CHARS = 200_000;
+/** Parsing that takes longer than this is stopped. */
+const PREVIEW_TIME_LIMIT_MS = 3000;
 
 export function MarkdownPreview({ content, bodyRef, documentPath = null, onOpenFile }: MarkdownPreviewProps) {
-    const [html, setHtml] = useState('');
+    const [preview, setPreview] = useState({ html: '', problem: '', path: documentPath });
+    // While another document's preview is still being made, show nothing
+    // rather than the previous one (whose links would resolve against this path).
+    const current = preview.path === documentPath;
     const renderedOnce = useRef(false);
 
     // Links must never navigate the app's own webview: a relative link would
@@ -69,10 +75,13 @@ export function MarkdownPreview({ content, bodyRef, documentPath = null, onOpenF
     }, [documentPath, onOpenFile]);
 
     useEffect(() => {
-        // A render still running for older text must not replace a newer one.
-        let cancelled = false;
-        const renderMarkdown = async () => {
-            const rawHtml = await marked.parse(content);
+        // Aborting stops the parser for older text, so it can never replace
+        // a newer result.
+        const controller = new AbortController();
+        const renderPreview = async () => {
+            const rawHtml = await runHeavyTaskOffThread(
+                { kind: 'markdown', text: content }, PREVIEW_TIME_LIMIT_MS, controller.signal);
+            if (controller.signal.aborted) return;
             // Explicit allowlist prevents SVG/MathML event-handler injection and
             // other vectors not blocked by DOMPurify's default heuristics.
             sanitizingPreview = true;
@@ -120,30 +129,40 @@ export function MarkdownPreview({ content, bodyRef, documentPath = null, onOpenF
             } finally {
                 sanitizingPreview = false;
             }
-            if (!cancelled) setHtml(cleanHtml);
+            setPreview({ html: cleanHtml, problem: '', path: documentPath });
         };
+        const render = () => renderPreview().catch((error: unknown) => {
+            if (controller.signal.aborted) return;
+            let problem = 'This document could not be previewed.';
+            if (error instanceof HeavyTaskTimeout) problem = 'This document takes too long to preview.';
+            else if (error instanceof Error && error.message === PREVIEW_TOO_COMPLEX) problem = PREVIEW_TOO_COMPLEX;
+            setPreview({ html: '', problem, path: documentPath });
+        });
 
-        // Parsing and sanitizing run on this thread. While typing with the
+        // Sanitizing and display run on this thread. While typing with the
         // preview open (split view), re-render once typing pauses instead of
         // on every keystroke; the first render is immediate.
         if (!renderedOnce.current) {
             renderedOnce.current = true;
-            void renderMarkdown();
-            return () => { cancelled = true; };
+            void render();
+            return () => { controller.abort(); };
         }
         const delay = content.length > LARGE_PREVIEW_CHARS ? 500 : 150;
-        const timer = window.setTimeout(() => { void renderMarkdown(); }, delay);
-        return () => { cancelled = true; window.clearTimeout(timer); };
-    }, [content]);
+        const timer = window.setTimeout(() => { void render(); }, delay);
+        return () => { controller.abort(); window.clearTimeout(timer); };
+    }, [content, documentPath]);
 
     return (
         <div className="markdown-preview-container">
+            {current && preview.problem && (
+                <p className="markdown-preview-problem" role="alert">{preview.problem}</p>
+            )}
             <div
                 ref={bodyRef}
                 className="markdown-body"
                 onClick={handleLinkActivation}
                 onAuxClick={handleLinkActivation}
-                dangerouslySetInnerHTML={{ __html: html }}
+                dangerouslySetInnerHTML={{ __html: current ? preview.html : '' }}
                 /* github-markdown-css paints .markdown-body from its own
                    prefers-color-scheme rules, which ignore the app's theme
                    setting. Inline tokens outrank it, so the preview follows

@@ -11,9 +11,10 @@
 //! re-checks the path: appended data is indexed (and filtered) incrementally,
 //! and a replaced or truncated file is reopened and indexed from the start.
 
+use crate::save::DocumentFolder;
 use crate::{
-    authorize_path, canonical_form, clean_path, file_identity, open_regular_file_any_size,
-    persist_with_retry, sweep_stale_temp_files, FILE_WRITE_LOCK, TEMP_WRITE_PREFIX,
+    authorize_path, canonical_form, clean_path, file_identity, grant_covers,
+    open_regular_file_any_size, FILE_WRITE_LOCK,
 };
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -72,11 +73,18 @@ const FILTER_WAIT: Duration = Duration::from_millis(20);
 /// Size limits for compiled patterns, so a hostile pattern can't make the
 /// regex engine allocate without bound.
 const REGEX_SIZE_LIMIT: usize = 10 << 20;
+/// A search can't be stopped while it matches one line, and the time that takes
+/// grows with the size of the compiled pattern. Up to this size, a search goes
+/// through `MATCH_KEEP` of a line; a larger pattern, which could need minutes
+/// for that much, through `DISPLAY_KEEP`: all that the viewer shows of a line.
+const LIGHT_PATTERN_SIZE: usize = 128 << 10;
 
 const NOT_OPEN: &str = "This file is no longer open in the viewer.";
 const TOO_MANY_OPEN: &str = "Too many large files are open. Close one first.";
 const BAD_TIME: &str = "Couldn't read that time. Use a format like 2026-10-07 14:30:00.";
 const TIME_SEARCH_TOO_LONG: &str = "Looking for that time took too long. The file may have no timestamps ZITEXT can read, or may not be in time order.";
+const LINE_TOO_LONG: &str =
+    "A line in this file is too long to search past in the time a search may take.";
 const SAME_AS_SOURCE: &str = "Choose a different file than the one being viewed.";
 
 // ---------------------------------------------------------------------------
@@ -443,6 +451,23 @@ struct LineMeta {
     /// Length without the `\n` or `\r\n` terminator.
     content_len: u64,
     terminated: bool,
+    /// The scanner was told to stop inside this line. Its kept text is
+    /// complete; where it ends is not known.
+    cut: bool,
+}
+
+/// When to give up on a line that never seems to end.
+#[derive(Clone, Copy, Default)]
+struct Stop<'a> {
+    cancel: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl Stop<'_> {
+    fn now(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 /// Reads lines forward from an offset, keeping at most `keep` bytes of each
@@ -459,6 +484,7 @@ struct LineScanner<'a> {
     /// The start of the current line, terminator included, up to `keep + 2`
     /// bytes (enough to see a `\r\n` right after the kept text).
     raw: Vec<u8>,
+    stop: Stop<'a>,
 }
 
 impl<'a> LineScanner<'a> {
@@ -472,7 +498,15 @@ impl<'a> LineScanner<'a> {
             end,
             keep,
             raw: Vec::new(),
+            stop: Stop::default(),
         }
+    }
+
+    /// Checked at every read once the text of a line that is kept has been
+    /// read, so a line of many gigabytes can't hold up the scan.
+    fn stopping(mut self, stop: Stop<'a>) -> Self {
+        self.stop = stop;
+        self
     }
 
     fn next_line(&mut self) -> io::Result<Option<LineMeta>> {
@@ -482,8 +516,13 @@ impl<'a> LineScanner<'a> {
         let mut raw_len = 0u64;
         let mut last_content_byte = None;
         let mut terminated = false;
+        let mut cut = false;
         loop {
             if self.pos == self.len {
+                if self.raw.len() >= cap && self.stop.now() {
+                    cut = true;
+                    break;
+                }
                 let next = self.buf_offset + self.len as u64;
                 if next >= self.end {
                     break;
@@ -536,6 +575,7 @@ impl<'a> LineScanner<'a> {
             raw_len,
             content_len,
             terminated,
+            cut,
         }))
     }
 
@@ -566,6 +606,9 @@ struct LineCursor<'a> {
     scanner: Option<LineScanner<'a>>,
     /// The number of the line the scanner returns next.
     next_number: u64,
+    stop: Stop<'a>,
+    /// The last line was cut, so where the next one starts is not known.
+    lost: bool,
 }
 
 impl<'a> LineCursor<'a> {
@@ -579,7 +622,14 @@ impl<'a> LineCursor<'a> {
             buffer,
             scanner: None,
             next_number: 0,
+            stop: Stop::default(),
+            lost: false,
         }
+    }
+
+    fn stopping(mut self, stop: Stop<'a>) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Positions the cursor so `next` returns line `target`. False when the
@@ -590,20 +640,19 @@ impl<'a> LineCursor<'a> {
         }
         let block = target / CHECKPOINT_LINES;
         let block_start = block * CHECKPOINT_LINES;
-        let reuse =
-            self.scanner.is_some() && self.next_number <= target && block_start <= self.next_number;
+        let reuse = self.scanner.is_some()
+            && !self.lost
+            && self.next_number <= target
+            && block_start <= self.next_number;
         if !reuse {
             let Some(offset) = self.epoch.checkpoint(block) else {
                 return Ok(false);
             };
-            self.scanner = Some(LineScanner::new(
-                &self.epoch.file,
-                offset,
-                self.end,
-                self.buffer,
-                self.keep,
-            ));
+            let scanner =
+                LineScanner::new(&self.epoch.file, offset, self.end, self.buffer, self.keep);
+            self.scanner = Some(scanner.stopping(self.stop));
             self.next_number = block_start;
+            self.lost = false;
         }
         while self.next_number < target {
             if self.next()?.is_none() {
@@ -620,6 +669,9 @@ impl<'a> LineCursor<'a> {
         if self.scanner.is_none() && !self.seek(self.next_number)? {
             return Ok(None);
         }
+        if self.lost {
+            return Err(LINE_TOO_LONG.to_string());
+        }
         let Some(scanner) = self.scanner.as_mut() else {
             return Ok(None);
         };
@@ -627,6 +679,7 @@ impl<'a> LineCursor<'a> {
             Some(line) => {
                 let number = self.next_number;
                 self.next_number += 1;
+                self.lost = line.cut;
                 Ok(Some((number, line)))
             }
             None => Ok(None),
@@ -663,7 +716,10 @@ fn read_display_lines(
     epoch: &Epoch,
     numbers: impl IntoIterator<Item = u64>,
 ) -> Result<Vec<LogLine>, String> {
-    let mut cursor = LineCursor::new(epoch, DISPLAY_KEEP, READ_BUFFER);
+    let mut cursor = LineCursor::new(epoch, DISPLAY_KEEP, READ_BUFFER).stopping(Stop {
+        cancel: Some(&epoch.cancel),
+        deadline: None,
+    });
     let mut lines = Vec::new();
     for number in numbers {
         if !cursor.seek(number)? {
@@ -740,6 +796,10 @@ fn spawn_indexer(epoch: &Arc<Epoch>) {
 // ---------------------------------------------------------------------------
 
 fn compile_rule(rule: &LineRule) -> Result<Option<Regex>, String> {
+    compile_rule_within(rule, REGEX_SIZE_LIMIT)
+}
+
+fn compile_rule_within(rule: &LineRule, size_limit: usize) -> Result<Option<Regex>, String> {
     if rule.pattern.is_empty() {
         return Ok(None);
     }
@@ -750,7 +810,7 @@ fn compile_rule(rule: &LineRule) -> Result<Option<Regex>, String> {
     };
     RegexBuilder::new(&pattern)
         .case_insensitive(!rule.case_sensitive)
-        .size_limit(REGEX_SIZE_LIMIT)
+        .size_limit(size_limit)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()
         .map(Some)
@@ -795,14 +855,18 @@ fn filter_pass(job: &FilterJob, frontier: u64) -> Result<(), String> {
         let progress = lock(&job.progress);
         (progress.consumed, progress.complete_lines)
     };
-    let mut scanner = LineScanner::new(&job.epoch.file, start, frontier, SCAN_CHUNK, MATCH_KEEP);
+    let mut scanner = LineScanner::new(&job.epoch.file, start, frontier, SCAN_CHUNK, MATCH_KEEP)
+        .stopping(Stop {
+            cancel: Some(&job.cancel),
+            deadline: None,
+        });
     let stored = lock(&job.progress).matches.len();
     let mut batch = Vec::new();
     let mut consumed = start;
     let mut published_at = start;
     let mut tail = None;
     while let Some(line) = scanner.next_line().map_err(read_error)? {
-        if job.cancel.load(Ordering::Relaxed) {
+        if line.cut || job.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let number = u32::try_from(line_number).map_err(|_| too_many_lines_to_filter())?;
@@ -1173,13 +1237,20 @@ fn parse_time_target(text: &str) -> Option<TimeTarget> {
     parse_timestamp(text).map(TimeTarget::Full)
 }
 
+fn until(deadline: Instant) -> Stop<'static> {
+    Stop {
+        cancel: None,
+        deadline: Some(deadline),
+    }
+}
+
 fn first_timestamp(epoch: &Epoch, deadline: Instant) -> Result<Option<TimeKey>, String> {
-    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK);
+    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK).stopping(until(deadline));
     while let Some((number, line)) = cursor.next()? {
         if let Some(found) = parse_timestamp(cursor.scanner().content(&line)) {
             return Ok(Some(found));
         }
-        if number.is_multiple_of(256) && Instant::now() >= deadline {
+        if line.cut || (number.is_multiple_of(256) && Instant::now() >= deadline) {
             return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
@@ -1198,6 +1269,9 @@ fn block_sample(cursor: &mut LineCursor, block: u64) -> Result<Option<TimeKey>, 
         }
         if let Some(found) = parse_timestamp(cursor.scanner().content(&line)) {
             return Ok(Some(found));
+        }
+        if line.cut {
+            return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
     Ok(None)
@@ -1225,7 +1299,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
             }
         }
     };
-    let mut sampler = LineCursor::new(epoch, TIMESTAMP_KEEP, READ_BUFFER);
+    let mut sampler = LineCursor::new(epoch, TIMESTAMP_KEEP, READ_BUFFER).stopping(until(deadline));
     let blocks = sampler.count.div_ceil(CHECKPOINT_LINES);
     // Invariant: block `low - 1` (if any) has a sample before the target, and
     // blocks from `high` on start at or after it (or have no sample, which is
@@ -1242,7 +1316,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
         }
     }
     let start = low.saturating_sub(1) * CHECKPOINT_LINES;
-    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK);
+    let mut cursor = LineCursor::new(epoch, TIMESTAMP_KEEP, SCAN_CHUNK).stopping(until(deadline));
     if !cursor.seek(start)? {
         return Ok(None);
     }
@@ -1252,7 +1326,7 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
                 return Ok(Some(number));
             }
         }
-        if number.is_multiple_of(256) && Instant::now() >= deadline {
+        if line.cut || (number.is_multiple_of(256) && Instant::now() >= deadline) {
             return Err(TIME_SEARCH_TOO_LONG.to_string());
         }
     }
@@ -1263,19 +1337,75 @@ fn find_time_within(epoch: &Epoch, target: &str, budget: Duration) -> Result<Opt
 // Search
 // ---------------------------------------------------------------------------
 
+/// How much of each line a search for this rule matches on.
+fn search_keep(rule: &LineRule) -> usize {
+    if compile_rule_within(rule, LIGHT_PATTERN_SIZE).is_ok() {
+        MATCH_KEEP
+    } else {
+        DISPLAY_KEEP
+    }
+}
+
+/// Tells a scan when it is out of time. Reading the clock after every line
+/// would slow down a search through short lines, and reading it every so many
+/// lines lets long lines run far past the deadline, so it is read after
+/// `PACE_LINES` lines or `PACE_BYTES` of text, whichever comes first.
+struct Pace {
+    deadline: Instant,
+    lines: u32,
+    bytes: u64,
+}
+
+const PACE_LINES: u32 = 64;
+const PACE_BYTES: u64 = 64 * 1024;
+
+impl Pace {
+    fn until(deadline: Instant) -> Self {
+        Pace {
+            deadline,
+            lines: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Called after each line with the length of text it took to get past it.
+    fn is_over(&mut self, bytes: u64) -> bool {
+        self.lines += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.lines < PACE_LINES && self.bytes < PACE_BYTES {
+            return false;
+        }
+        self.lines = 0;
+        self.bytes = 0;
+        Instant::now() >= self.deadline
+    }
+}
+
 /// `from_line` is exclusive; None searches from the start of the file
 /// (forwards) or from its end (backwards), so the first and last lines can
-/// be found too.
+/// be found too. Matches on the first `keep` bytes of a line, at most
+/// `MATCH_KEEP`. Out of time, it stops within `PACE_LINES` short lines or one
+/// long line.
 fn search_in(
     epoch: &Epoch,
     from_line: Option<u64>,
     backwards: bool,
     rule: &Regex,
+    keep: usize,
     budget: Duration,
 ) -> Result<SearchHit, String> {
     let deadline = Instant::now() + budget;
-    let mut cursor = LineCursor::new(epoch, MATCH_KEEP, SCAN_CHUNK);
+    let mut pace = Pace::until(deadline);
+    let mut cursor = LineCursor::new(epoch, MATCH_KEEP, SCAN_CHUNK).stopping(until(deadline));
     let count = cursor.count;
+    let hit = |line| SearchHit {
+        line: Some(line),
+        stopped_at: None,
+    };
+    let stopped = |at| SearchHit {
+        line: None,
+        stopped_at: Some(at),
+    };
     let not_found = SearchHit {
         line: None,
         stopped_at: None,
@@ -1292,61 +1422,67 @@ fn search_in(
             return Ok(not_found);
         }
         while let Some((number, line)) = cursor.next()? {
-            if rule.is_match(cursor.scanner().content(&line)) {
-                return Ok(SearchHit {
-                    line: Some(number),
-                    stopped_at: None,
-                });
+            let content = cursor.scanner().content(&line);
+            if rule.is_match(&content[..content.len().min(keep)]) {
+                return Ok(hit(number));
             }
-            if number.is_multiple_of(64) && Instant::now() >= deadline {
-                return Ok(SearchHit {
-                    line: None,
-                    stopped_at: Some(number),
-                });
+            if line.cut || pace.is_over(line.raw_len) {
+                return Ok(stopped(number));
             }
         }
         return Ok(not_found);
     }
-    // Backwards: scan each checkpoint block forward and keep its last match,
-    // moving to the block before when there is none.
-    let upper = from_line.unwrap_or(u64::MAX).min(count);
-    if upper == 0 {
-        return Ok(not_found);
-    }
-    let mut block = (upper - 1) / CHECKPOINT_LINES;
-    loop {
-        let first = block * CHECKPOINT_LINES;
-        let mut last_match = None;
-        if cursor.seek(first)? {
-            while let Some((number, line)) = cursor.next()? {
-                if number >= upper {
-                    break;
-                }
-                if rule.is_match(cursor.scanner().content(&line)) {
-                    last_match = Some(number);
-                }
-                if number + 1 >= upper {
-                    break;
-                }
+    // Backwards: find where the lines of a checkpoint block start, then match
+    // them from the last one up, moving to the block before when there is none.
+    // Matching in the order of the search is what lets it stop at any line.
+    let mut upper = from_line.unwrap_or(u64::MAX).min(count);
+    let mut lines = Vec::new();
+    let mut text = Vec::new();
+    let mut resumed = true;
+    while upper > 0 {
+        let first = (upper - 1) / CHECKPOINT_LINES * CHECKPOINT_LINES;
+        lines.clear();
+        let known = cursor.seek(first)?;
+        while known && first + (lines.len() as u64) < upper {
+            let Some((_, line)) = cursor.next()? else {
+                break;
+            };
+            let kept = line.content_len.min(keep as u64) as usize;
+            lines.push((line.start, kept));
+            // Only the block a search starts in has to be read past the
+            // deadline: without it, searching on from here would get nowhere.
+            if !resumed && pace.is_over(line.raw_len) {
+                return Ok(stopped(upper));
             }
         }
-        if last_match.is_some() {
-            return Ok(SearchHit {
-                line: last_match,
-                stopped_at: None,
-            });
+        resumed = false;
+        while let Some(&(last_start, last_kept)) = lines.last() {
+            // As many of the last lines as fit are read together.
+            let end = last_start + last_kept as u64;
+            let from = lines.partition_point(|&(start, _)| end - start > SCAN_CHUNK as u64);
+            let begin = lines[from].0;
+            text.resize((end - begin) as usize, 0);
+            let read = read_full_at(&epoch.file, &mut text, begin).map_err(read_error)?;
+            for index in (from..lines.len()).rev() {
+                let (start, kept) = lines[index];
+                let at = (start - begin) as usize;
+                let number = first + index as u64;
+                // Less was read when the file was truncated in the meantime.
+                let found = text[..read]
+                    .get(at..at + kept)
+                    .is_some_and(|content| rule.is_match(content));
+                if found {
+                    return Ok(hit(number));
+                }
+                if number > 0 && pace.is_over(kept as u64) {
+                    return Ok(stopped(number));
+                }
+            }
+            lines.truncate(from);
         }
-        if block == 0 {
-            return Ok(not_found);
-        }
-        if Instant::now() >= deadline {
-            return Ok(SearchHit {
-                line: None,
-                stopped_at: Some(first),
-            });
-        }
-        block -= 1;
+        upper = first;
     }
+    Ok(not_found)
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,27 +1665,20 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     if same_path || same_file {
         return Err(SAME_AS_SOURCE.to_string());
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| "The export destination has no folder.".to_string())?;
 
     // Written beside the destination and renamed over it, so a failed export
     // never leaves a half-written file under the chosen name. The rename
     // replaces the directory entry itself and never follows a link there.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMP_WRITE_PREFIX);
-    #[cfg(unix)]
-    if existing.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let temp = builder
-        .tempfile_in(parent)
+    let folder = DocumentFolder::open(&destination, grant_covers)?;
+    let original = folder.original()?;
+    let temp = folder
+        .create_temp(original.is_some())
         .map_err(|e| format!("Couldn't create the exported file: {e}"))?;
-    if let Some(metadata) = &existing {
-        temp.as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|e| format!("Couldn't keep the file's permissions: {e}"))?;
+    if let Some(original) = &original {
+        if !original.copy_access_to(&temp) {
+            let reason = "its permissions can't be kept. Export to a new file instead.";
+            original.restrict_access_of(&temp, &io::Error::other(reason))?;
+        }
     }
     let mut out = io::BufWriter::with_capacity(SCAN_CHUNK, temp);
     let written = export_selection(&session, selection, &mut out)?;
@@ -1561,13 +1690,11 @@ fn export_sync(id: u64, destination: &str, selection: ExportSelection) -> Result
     let _write_guard = FILE_WRITE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .blocking_lock();
-    persist_with_retry(temp, &destination)
+    folder
+        .publish(temp)
         .map_err(|e| format!("Couldn't replace the destination file: {e}"))?;
-    #[cfg(unix)]
-    {
-        let _ = File::open(parent).and_then(|directory| directory.sync_all());
-    }
-    sweep_stale_temp_files(parent);
+    let _ = folder.sync();
+    folder.sweep();
     Ok(written)
 }
 
@@ -1797,7 +1924,14 @@ fn search_sync(
         });
     };
     let epoch = current_epoch(&session);
-    search_in(&epoch, from_line, backwards, &regex, SEARCH_TIME_BUDGET)
+    search_in(
+        &epoch,
+        from_line,
+        backwards,
+        &regex,
+        search_keep(rule),
+        SEARCH_TIME_BUDGET,
+    )
 }
 
 fn find_time_sync(id: u64, target: &str) -> Result<Option<u64>, String> {
@@ -1907,6 +2041,7 @@ pub async fn large_file_close(id: u64) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::grant_folder;
+    use crate::TEMP_WRITE_PREFIX;
     use std::path::Path;
 
     /// The registry is shared by the whole process, and the session cap test
@@ -2540,6 +2675,64 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_never_ends_can_be_stopped() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("endless.log");
+        // A line of a terabyte that takes up no disk space.
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"start").unwrap();
+        file.set_len(1 << 40).unwrap();
+        let file = File::open(&path).unwrap();
+        let cancel = AtomicBool::new(true);
+        for stop in [
+            until(Instant::now()),
+            Stop {
+                cancel: Some(&cancel),
+                deadline: None,
+            },
+        ] {
+            let mut scanner =
+                LineScanner::new(&file, 0, 1 << 40, SCAN_CHUNK, MATCH_KEEP).stopping(stop);
+            let line = scanner.next_line().unwrap().unwrap();
+            assert!(line.cut && !line.terminated);
+            assert_eq!(scanner.content(&line).len(), MATCH_KEEP);
+            assert!(scanner.content(&line).starts_with(b"start"));
+        }
+    }
+
+    #[test]
+    fn a_search_gives_up_inside_a_huge_line() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("huge.log");
+        let mut text = b"first\nneedle ".to_vec();
+        text.resize(text.len() + 8 * SCAN_CHUNK, b'x');
+        text.extend(b"\nlast\n");
+        fs::write(&path, &text).unwrap();
+        let (opened, _) = open_indexed(&path);
+        let epoch = current_epoch(&session(opened.0).unwrap());
+        let search = |pattern: &str, from: Option<u64>, budget: Duration| {
+            let rule = compile_rule(&rule(pattern)).unwrap().unwrap();
+            search_in(&epoch, from, false, &rule, MATCH_KEEP, budget)
+        };
+        let enough = Duration::from_secs(60);
+        assert_eq!(search("last", Some(0), enough).unwrap().line, Some(2));
+        // The start of the huge line is still searched before giving up.
+        let found = search("needle", Some(0), Duration::ZERO).unwrap();
+        assert_eq!(found.line, Some(1));
+        let stopped = search("last", Some(0), Duration::ZERO).unwrap();
+        assert_eq!((stopped.line, stopped.stopped_at), (None, Some(1)));
+        // Going on from there means getting past it, which has a limit too.
+        assert_eq!(
+            search("last", Some(1), Duration::ZERO).map(|hit| hit.line),
+            Err(LINE_TOO_LONG.to_string())
+        );
+        // Showing the lines around it has no time limit.
+        assert_eq!(texts(&all_lines(opened.0))[2], "last");
+    }
+
+    #[test]
     fn search_reports_where_it_stopped_when_out_of_time() {
         let _serial = serial();
         let directory = granted_dir();
@@ -2548,12 +2741,150 @@ mod tests {
         let (opened, _) = open_indexed(&path);
         let epoch = current_epoch(&session(opened.0).unwrap());
         let absent = compile_rule(&rule("absent")).unwrap().unwrap();
-        let forwards = search_in(&epoch, Some(10), false, &absent, Duration::ZERO).unwrap();
-        assert_eq!(forwards.line, None);
-        let stopped = forwards.stopped_at.expect("stopped");
-        assert!(stopped > 10 && stopped < 5000);
-        let backwards = search_in(&epoch, Some(4000), true, &absent, Duration::ZERO).unwrap();
-        assert_eq!(backwards.stopped_at, Some(3584));
+        let search = |from: u64, backwards: bool| {
+            search_in(
+                &epoch,
+                Some(from),
+                backwards,
+                &absent,
+                MATCH_KEEP,
+                Duration::ZERO,
+            )
+            .unwrap()
+        };
+        // Out of time from the start, it still gets some short lines further.
+        for (from, backwards, stopped_at) in [
+            (10, false, Some(74)),
+            (4000, true, Some(3936)),
+            (3584, true, Some(3520)),
+            (4999, false, None),
+            (0, true, None),
+        ] {
+            let hit = search(from, backwards);
+            assert_eq!((hit.line, hit.stopped_at), (None, stopped_at), "{from}");
+        }
+    }
+
+    /// Searches the way the viewer does: on from where each call stopped.
+    fn search_on(
+        epoch: &Epoch,
+        from: Option<u64>,
+        backwards: bool,
+        rule: &Regex,
+        budget: Duration,
+    ) -> Option<u64> {
+        let mut from = from;
+        loop {
+            let hit = search_in(epoch, from, backwards, rule, MATCH_KEEP, budget).unwrap();
+            if hit.stopped_at.is_none() {
+                return hit.line;
+            }
+            assert_eq!(hit.line, None);
+            assert_ne!(hit.stopped_at, from, "no progress");
+            from = hit.stopped_at;
+        }
+    }
+
+    #[test]
+    fn searching_on_after_a_stop_finds_what_one_long_search_finds() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("mixed.log");
+        // Over two checkpoint blocks, with empty, long and CRLF lines, and
+        // matches at both ends of the file and of a block.
+        let mut text = Vec::new();
+        for number in 0..1300u32 {
+            if [0, 511, 512, 700, 1299].contains(&number) {
+                text.extend(b"needle ");
+            }
+            text.resize(text.len() + (number as usize % 7) * 40, b'x');
+            if number % 400 == 3 {
+                text.resize(text.len() + 300_000, b'y');
+            }
+            text.extend(if number % 5 == 0 { "\r\n" } else { "\n" }.bytes());
+        }
+        text.truncate(text.len() - 1);
+        fs::write(&path, &text).unwrap();
+        let (opened, _) = open_indexed(&path);
+        let epoch = current_epoch(&session(opened.0).unwrap());
+        let needle = compile_rule(&rule("needle")).unwrap().unwrap();
+        for (backwards, expected) in [
+            (false, [0, 511, 512, 700, 1299]),
+            (true, [1299, 700, 512, 511, 0]),
+        ] {
+            for budget in [Duration::ZERO, Duration::from_secs(60)] {
+                let mut from = None;
+                for line in expected {
+                    let found = search_on(&epoch, from, backwards, &needle, budget);
+                    assert_eq!(found, Some(line), "backwards {backwards} {budget:?}");
+                    from = found;
+                }
+                let found = search_on(&epoch, from, backwards, &needle, budget);
+                assert_eq!(found, None, "backwards {backwards} {budget:?}");
+            }
+        }
+        // An empty line matches at its place.
+        let empty = compile_rule(&regex_rule("^$")).unwrap().unwrap();
+        let found = search_on(&epoch, Some(1299), true, &empty, Duration::ZERO);
+        assert_eq!(found, Some(1295));
+    }
+
+    #[test]
+    fn a_search_through_long_lines_stops_in_time_both_ways() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("long-lines.log");
+        // One checkpoint block of lines that take a while each.
+        let line = [vec![b'a'; MATCH_KEEP - 1], vec![b'\n']].concat();
+        let mut file = File::create(&path).unwrap();
+        for _ in 0..40 {
+            file.write_all(&line).unwrap();
+        }
+        drop(file);
+        let (opened, _) = open_indexed(&path);
+        let epoch = current_epoch(&session(opened.0).unwrap());
+        let absent = compile_rule(&regex_rule("(a|b)*[ab]{200}c"))
+            .unwrap()
+            .unwrap();
+        for backwards in [false, true] {
+            let from = Some(if backwards { 40 } else { 0 });
+            let hit =
+                search_in(&epoch, from, backwards, &absent, MATCH_KEEP, Duration::ZERO).unwrap();
+            // Not one line more than it needs to get any further.
+            let expected = if backwards { 39 } else { 1 };
+            assert_eq!((hit.line, hit.stopped_at), (None, Some(expected)));
+        }
+    }
+
+    #[test]
+    fn a_costly_pattern_is_searched_for_in_the_shown_part_of_a_line() {
+        let _serial = serial();
+        let directory = granted_dir();
+        let path = directory.path().join("far.log");
+        let mut text = b"first\nnear ".to_vec();
+        text.resize(DISPLAY_KEEP + 1000, b'x');
+        text.extend(b" beyond ");
+        text.resize(text.len() + MATCH_KEEP, b'x');
+        text.extend(b" unseen\nlast\n");
+        fs::write(&path, &text).unwrap();
+        let (opened, _) = open_indexed(&path);
+        let costly = |word: &str| regex_rule(&format!("{word}|[^c]*q[^c]{{1000}}c"));
+        for backwards in [false, true] {
+            let from = Some(if backwards { 2 } else { 0 });
+            let line = |rule: LineRule| search_sync(opened.0, from, backwards, &rule).unwrap().line;
+            assert_eq!(line(costly("near")), Some(1));
+            assert_eq!(line(costly("beyond")), None);
+            // Everyday patterns are still found further into the line.
+            for light in [
+                rule("beyond"),
+                regex_rule("beyond|gone"),
+                regex_rule(r"\bbey\w+\s"),
+                regex_rule(r"^\S+ .*beyond.*\d{0,3}"),
+            ] {
+                assert_eq!(line(light), Some(1));
+            }
+            assert_eq!(line(rule("unseen")), None);
+        }
     }
 
     fn ts(year: Option<u16>, month: u8, day: u8, h: u32, m: u32, s: u32, ms: u16) -> TimeKey {

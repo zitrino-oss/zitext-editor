@@ -1,5 +1,5 @@
 /** Background tasks and stale results. */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runHeavyTask } from './heavyTaskRunner';
 import { applyDataTransformAsync } from './dataTransform';
 
@@ -42,9 +42,64 @@ describe('stopping a background task', () => {
             .rejects.toBeInstanceOf(HeavyTaskAborted);
     });
 
-    it('counts every match when asked to (a mark runs over the whole text)', () => {
-        const text = 'a'.repeat(30_000);
-        expect(runHeavyTask({ kind: 'regexRun', pattern: 'a', flags: 'g', text })).toBe('20000');
-        expect(runHeavyTask({ kind: 'regexRun', pattern: 'a', flags: 'g', text, allMatches: true })).toBe('30000');
+    it('starts no worker for a task aborted while the worker code was loading', async () => {
+        const started = vi.fn();
+        vi.stubGlobal('Worker', class {});
+        vi.doMock('../workers/heavyTasks.worker?worker', () => ({
+            default: class { constructor() { started(); } postMessage() {} terminate() {} },
+        }));
+        try {
+            const { HeavyTaskAborted, runHeavyTaskOffThread } = await import('./heavyTasks');
+            const controller = new AbortController();
+            const task = runHeavyTaskOffThread({ kind: 'minifyJson', text: '{}' }, 1000, controller.signal);
+            controller.abort();
+            await expect(task).rejects.toBeInstanceOf(HeavyTaskAborted);
+            expect(started).not.toHaveBeenCalled();
+        } finally {
+            vi.doUnmock('../workers/heavyTasks.worker?worker');
+            vi.unstubAllGlobals();
+        }
+    });
+});
+
+describe('a background task that never finishes', () => {
+    it.each([
+        ['a preview', { kind: 'markdown', text: 'x' } as const],
+        ['a regular expression', { kind: 'regexRun', pattern: '(a+)+$', flags: 'g', text: 'x' } as const],
+    ])('is stopped at the time limit: %s', async (_name, task) => {
+        const terminate = vi.fn();
+        vi.stubGlobal('Worker', class {});
+        vi.stubGlobal('window', globalThis);
+        vi.doMock('../workers/heavyTasks.worker?worker', () => ({
+            default: class { postMessage() {} terminate() { terminate(); } },
+        }));
+        try {
+            const { HeavyTaskTimeout, runHeavyTaskOffThread } = await import('./heavyTasks');
+            await expect(runHeavyTaskOffThread(task, 20)).rejects.toBeInstanceOf(HeavyTaskTimeout);
+            expect(terminate).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.doUnmock('../workers/heavyTasks.worker?worker');
+            vi.unstubAllGlobals();
+        }
+    });
+});
+
+describe('running a regular expression to see that it finishes', () => {
+    const run = (pattern: string, text: string, byLine = false) =>
+        runHeavyTask({ kind: 'regexRun', pattern, flags: 'gu', text, byLine });
+
+    it('goes through the whole text, however many matches come first', () => {
+        // A slow last line must be reached, not hidden by the lines before it.
+        expect(run('x|a', `${'x\n'.repeat(30_000)}a`, true)).toBe('30001');
+        expect(run('x|a', `${'x\n'.repeat(30_000)}a`)).toBe('30001');
+    });
+
+    it('runs on each line by itself when asked to', () => {
+        // Over the whole text the quotes would pair up across lines.
+        expect(run('"[^"]*"|b', '"\nb\n"')).toBe('1');
+        expect(run('"[^"]*"|b', '"\nb\n"', true)).toBe('1');
+        expect(run('"[^"]*"|b', '"\nb\nb\n"')).toBe('1');
+        expect(run('"[^"]*"|b', '"\nb\nb\n"', true)).toBe('2');
+        expect(run('^a$', 'a\na', true)).toBe('2');
     });
 });

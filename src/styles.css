@@ -2389,6 +2389,13 @@ body {
   color: var(--text);
 }
 
+.markdown-preview-problem {
+  margin: 0;
+  padding: 45px 45px 0;
+  text-align: center;
+  color: var(--text-muted);
+}
+
 .markdown-body {
   box-sizing: border-box;
   min-width: 200px;

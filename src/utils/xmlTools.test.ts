@@ -61,3 +61,48 @@ describe('formatXml keeps the document as written', () => {
             .toBe('<?xml version="1.0"?>\n<!-- header -->\n<root>\n  <a/>\n</root>');
     });
 });
+
+describe('formatXml finds the real DOCTYPE', () => {
+    const dtd = '<!DOCTYPE r [<!ENTITY co "Acme"><!ELEMENT r ANY>]><r><a/></r>';
+
+    it.each([
+        ['a comment', '<!-- <!DOCTYPE x> -->'],
+        ['a processing instruction', '<?note <!DOCTYPE x> ?>'],
+        ['a declaration and comments', '\uFEFF<?xml version="1.0"?>\n<!-- a -->\n<!-- <!DOCTYPE x> -->\n'],
+    ])('keeps the internal subset after %s that mentions one', (_name, before) => {
+        expect(() => formatXml(before + dtd)).toThrow(/internal DTD subset.*left unchanged/i);
+    });
+
+    it('ignores "<!DOCTYPE" that is only text', () => {
+        const source = '<!-- <!DOCTYPE x [ --><!DOCTYPE r SYSTEM "r.dtd"><r><![CDATA[<!DOCTYPE y [ ]>]]></r>';
+        expect(formatXml(source)).toContain('<!DOCTYPE r SYSTEM "r.dtd">');
+        expect(formatXml('<r><![CDATA[<!DOCTYPE y []>]]></r>')).toContain('<![CDATA[<!DOCTYPE y []>]]>');
+    });
+});
+
+describe('formatXml keeps white space that is content', () => {
+    it.each([
+        ['a space', '<sep> </sep>'],
+        ['tabs and line breaks', '<sep>\t\n </sep>'],
+        ['a no-break space', '<sep>\u00A0</sep>'],
+        ['an em space written as a reference', '<sep>&#8195;</sep>'],
+        ['a space written as a reference', '<sep>&#32;</sep>'],
+    ])('keeps %s as an element\'s only text', (_name, element) => {
+        expect(formatXml(`<r><a>x</a>${element}</r>`)).toBe(`<r>\n  <a>x</a>\n  ${element}\n</r>`);
+    });
+
+    it('does not indent next to text that is not XML white space', () => {
+        expect(formatXml('<r>\u00A0<a/></r>')).toBe('<r>\u00A0<a/></r>');
+        expect(formatXml('<r><a/>\u2028<b/></r>')).toBe('<r><a/>\u2028<b/></r>');
+    });
+
+    it('still replaces white space between elements', () => {
+        expect(formatXml('<r> <a> <b/>\n\n</a>\t<!-- c --> </r>'))
+            .toBe('<r>\n  <a>\n    <b/>\n  </a>\n  <!-- c -->\n</r>');
+    });
+
+    it('gives the same result when it runs again', () => {
+        const once = formatXml('<r><sep> </sep><a><b> </b></a><c>\n</c></r>');
+        expect(formatXml(once)).toBe(once);
+    });
+});

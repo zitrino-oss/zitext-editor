@@ -4,6 +4,7 @@ import { editor } from 'monaco-editor';
 import { copySelection, cutSelection, pasteFromClipboard } from '../utils/editorCommands';
 import { isMac } from '../utils/shortcuts';
 import { initialModelText } from '../utils/initialModelText';
+import { syncKeptModel } from '../utils/editorModels';
 import '../monaco-config'; // Configure Monaco workers
 
 interface EditorPanelProps {
@@ -194,6 +195,11 @@ export function EditorPanel({
     onSelectionChangeRef.current = onSelectionChange;
     onEditorReadyRef.current = onEditorReady;
     onFocusRef.current = onFocus;
+    const contentRef = useRef(content);
+    contentRef.current = content;
+    const modelPathRef = useRef(modelPath);
+    modelPathRef.current = modelPath;
+    const catchingUpRef = useRef(false);
     const allowJsonCommentsRef = useRef(allowJsonComments ?? false);
     allowJsonCommentsRef.current = allowJsonComments ?? false;
 
@@ -348,6 +354,27 @@ export function EditorPanel({
         editorRef.current.revealLineInCenterIfOutsideViewport(cursorLine, editor.ScrollType.Immediate);
     }, [cursorLine, cursorColumn]);
 
+    // Switching to another tab reuses that tab's kept model as well. The
+    // wrapper then writes to it only if `value` differs from the previous
+    // tab's text, so two tabs with the same text would leave it out of date.
+    // Catching up is not an edit: it must not mark the tab as changed.
+    // Declared before the scroll restore and the reveal, which come last.
+    useEffect(() => {
+        const ed = editorRef.current;
+        const model = ed?.getModel();
+        if (!ed || !model) return;
+        const version = model.getVersionId();
+        catchingUpRef.current = true;
+        try {
+            syncKeptModel(model, contentRef.current, ed);
+        } finally {
+            catchingUpRef.current = false;
+        }
+        if (model.getVersionId() !== version) ed.setPosition({ lineNumber: cursorLine, column: cursorColumn });
+        // Only when another document is shown.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [modelPath]);
+
     useEffect(() => {
         if (!editorRef.current) return;
         editorRef.current.setScrollPosition({ scrollTop, scrollLeft });
@@ -390,6 +417,13 @@ export function EditorPanel({
         if (isActivePane) applyJsonDiagnostics(monaco, allowJsonComments ?? false);
         monaco.languages.typescript.javascriptDefaults.setEagerModelSync(true);
         monaco.languages.typescript.typescriptDefaults.setEagerModelSync(true);
+        // Both panes of a split view can come back from the preview together.
+        // Once their editors exist, each finds the shared model held by the
+        // other and leaves it alone, so a kept model catches up before that.
+        // (The wrapper keeps the first render's copy of this function, so the
+        // path and text come from refs.)
+        const kept = monaco.editor.getModel(monaco.Uri.parse(modelPathRef.current));
+        if (kept) syncKeptModel(kept, contentRef.current);
     };
 
     const handleEditorDidMount = useCallback((editor: editor.IStandaloneCodeEditor, monaco: Monaco) => {
@@ -397,6 +431,12 @@ export function EditorPanel({
         // Keybinding overrides (Find / Replace) are registered in the useEffect above,
         // which fires once isEditorReady becomes true.
         setIsEditorReady(true);
+
+        // The wrapper reuses a kept model as it is and updates it only when
+        // `value` changes later. This runs before the wrapper listens for
+        // changes, so catching up is not reported as an edit.
+        const model = editor.getModel();
+        if (model) syncKeptModel(model, contentRef.current, editor);
 
         editor.setPosition({ lineNumber: cursorLine, column: cursorColumn });
         editor.setScrollPosition({ scrollTop, scrollLeft });
@@ -479,7 +519,7 @@ export function EditorPanel({
     }, [cursorLine, cursorColumn, scrollTop, scrollLeft]);
 
     function handleEditorChange(value: string | undefined) {
-        if (value !== undefined) {
+        if (value !== undefined && !catchingUpRef.current) {
             onChange(value);
         }
     }
@@ -510,6 +550,9 @@ export function EditorPanel({
                     fontSize,
                     fontFamily,
                     wordWrap: wordWrap ? 'on' : 'off',
+                    // A link's hover is trusted markdown built from the text, so crafted
+                    // text could put a clickable command in it.
+                    links: false,
                     readOnly: isReadOnly,
                     lineNumbers: 'on',
                     minimap: { enabled: showMinimap },

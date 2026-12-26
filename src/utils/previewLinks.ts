@@ -24,20 +24,27 @@ function safeDecode(value: string): string {
     }
 }
 
-/** Resolves `target` against the directory of `documentPath`, normalizing `.`/`..`. */
+/**
+ * Resolves `target` against the directory of `documentPath`, normalizing
+ * `.`/`..`. Returns null for a link that climbs above the document's root.
+ */
 function resolveAgainstDocument(target: string, documentPath: string): string | null {
     const separator = documentPath.includes('\\') && !documentPath.includes('/') ? '\\' : '/';
     const isAbsolute = target.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(target);
     const docParts = documentPath.split(/[\\/]/);
     docParts.pop(); // file name
     const parts = isAbsolute ? [] : docParts;
+    // The root of a network path is its server and share (\\server\share\...).
+    // Climbing past them would name another server, and Windows signs in to a
+    // server as soon as one of its paths is touched.
+    const rootLength = !isAbsolute && /^[\\/]{2}/.test(documentPath) ? 4 : 1;
     for (const segment of target.split(/[\\/]/)) {
         if (segment === '' || segment === '.') {
             if (parts.length === 0) parts.push(''); // keep a leading root marker
             continue;
         }
         if (segment === '..') {
-            if (parts.length > 1) parts.pop();
+            if (parts.length > rootLength) parts.pop();
             else return null; // escapes above the filesystem root
             continue;
         }

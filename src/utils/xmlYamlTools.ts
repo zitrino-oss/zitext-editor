@@ -8,25 +8,48 @@ import { parseDocument, visit, type Document } from 'yaml';
 const MAX_FORMAT_INPUT_CHARS = 20_000_000; // ~20M characters
 const XML_NAMESPACE = 'http://www.w3.org/XML/1998/namespace';
 
-function hasInternalDtdSubset(text: string): boolean {
-    const start = text.search(/<!DOCTYPE\b/i);
-    if (start < 0) return false;
-    let quote: '"' | "'" | null = null;
-    for (let index = start + 9; index < text.length; index += 1) {
+/** Index just after the comment or processing instruction at `index`, or `index` if there is none. */
+function skipCommentOrInstruction(text: string, index: number): number {
+    const close = text.startsWith('<!--', index) ? '-->' : text.startsWith('<?', index) ? '?>' : null;
+    if (!close) return index;
+    const end = text.indexOf(close, index + 2);
+    return end < 0 ? text.length : end + close.length;
+}
+
+/**
+ * The DOCTYPE declaration, with its internal subset as written (null if it has
+ * none). Only the prolog is searched, past comments and processing
+ * instructions: "<!DOCTYPE" inside those, or inside the document (CDATA), is
+ * not the declaration.
+ */
+function findDoctype(text: string): { internalSubset: string | null } | null {
+    let index = 0;
+    for (;;) {
+        while (/\s/.test(text.charAt(index))) index += 1;
+        const next = skipCommentOrInstruction(text, index);
+        if (next === index) break;
+        index = next;
+    }
+    if (!/^<!DOCTYPE\b/i.test(text.slice(index, index + 10))) return null;
+
+    let quote = '';
+    let subsetStart = -1;
+    for (index += 9; index < text.length; index += 1) {
         const character = text[index];
         if (quote) {
-            if (character === quote) quote = null;
-            continue;
-        }
-        if (character === '"' || character === "'") {
+            if (character === quote) quote = '';
+        } else if (character === '"' || character === "'") {
             quote = character;
-        } else if (character === '[') {
-            return true;
-        } else if (character === '>') {
-            return false;
+        } else if (subsetStart < 0) {
+            if (character === '[') subsetStart = index + 1;
+            else if (character === '>') break;
+        } else if (character === ']') {
+            return { internalSubset: text.slice(subsetStart, index) };
+        } else {
+            index = Math.max(index, skipCommentOrInstruction(text, index) - 1);
         }
     }
-    return false;
+    return { internalSubset: subsetStart < 0 ? null : text.slice(subsetStart) };
 }
 
 function preservesXmlSpace(element: Element): boolean {
@@ -38,6 +61,27 @@ function preservesXmlSpace(element: Element): boolean {
         current = current.parentElement;
     }
     return false;
+}
+
+/**
+ * XML's own white space. `trim()` also removes characters that are ordinary
+ * content in XML, such as the no-break space.
+ */
+const XML_BLANK = /^[ \t\r\n]*$/;
+
+/**
+ * Whether the text in an element is content, so that its white space must stay
+ * as written. White space alone is layout when it stands between other nodes,
+ * but it is the element's value when there is nothing else in it.
+ */
+function hasTextContent(element: Element): boolean {
+    if (preservesXmlSpace(element)) return true;
+    const children = Array.from(element.childNodes);
+    const onlyText = children.every(child => child.nodeType === Node.TEXT_NODE);
+    return children.some(child =>
+        child.nodeType === Node.CDATA_SECTION_NODE
+        || (child.nodeType === Node.TEXT_NODE && (onlyText || !XML_BLANK.test(child.nodeValue ?? '')))
+    );
 }
 
 function parseXmlDocument(text: string): XMLDocument {
@@ -53,14 +97,14 @@ function parseXmlDocument(text: string): XMLDocument {
 /**
  * Produce a semantic signature for round-trip verification. Formatting-only
  * whitespace inside element-only content is ignored, while every text node in
- * mixed content, CDATA, comments, processing instructions, namespaces, and
- * attributes remains significant.
+ * mixed content, white space that is an element's whole value, CDATA, comments,
+ * processing instructions, namespaces, and attributes remain significant.
  */
 function xmlSemanticSignature(node: Node): unknown {
     switch (node.nodeType) {
         case Node.DOCUMENT_NODE:
             return ['document', ...Array.from(node.childNodes)
-                .filter(child => child.nodeType !== Node.TEXT_NODE || Boolean(child.nodeValue?.trim()))
+                .filter(child => child.nodeType !== Node.TEXT_NODE || !XML_BLANK.test(child.nodeValue ?? ''))
                 .map(xmlSemanticSignature)];
         case Node.DOCUMENT_TYPE_NODE: {
             const doctype = node as DocumentType;
@@ -68,11 +112,7 @@ function xmlSemanticSignature(node: Node): unknown {
         }
         case Node.ELEMENT_NODE: {
             const element = node as Element;
-            const children = Array.from(element.childNodes);
-            const hasMixedContent = preservesXmlSpace(element) || children.some(child =>
-                child.nodeType === Node.CDATA_SECTION_NODE
-                || (child.nodeType === Node.TEXT_NODE && Boolean(child.nodeValue?.trim()))
-            );
+            const keepsText = hasTextContent(element);
             const attributes = Array.from(element.attributes)
                 .map(attribute => [
                     attribute.namespaceURI ?? '',
@@ -80,10 +120,8 @@ function xmlSemanticSignature(node: Node): unknown {
                     attribute.value,
                 ])
                 .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-            const semanticChildren = children
-                .filter(child => hasMixedContent
-                    || child.nodeType !== Node.TEXT_NODE
-                    || Boolean(child.nodeValue?.trim()))
+            const semanticChildren = Array.from(element.childNodes)
+                .filter(child => keepsText || child.nodeType !== Node.TEXT_NODE)
                 .map(xmlSemanticSignature);
             return [
                 'element',
@@ -118,11 +156,18 @@ export function formatXml(text: string, indent: number = 2): string {
         throw new Error('XML input is too large to format.');
     }
     try {
-        if (hasInternalDtdSubset(text)) {
+        const internalSubset = findDoctype(text)?.internalSubset ?? null;
+        if (internalSubset !== null) {
             throw new Error('XML documents with an internal DTD subset are left unchanged because browser serialization cannot preserve that subset safely');
         }
         const declaration = /^\uFEFF?\s*(<\?xml(?=\s|\?>)[\s\S]*?\?>)/i.exec(text)?.[1];
-        const originalSignature = JSON.stringify(xmlSemanticSignature(parseXmlDocument(text)));
+        const originalDocument = parseXmlDocument(text);
+        // The parsed tree doesn't expose the DTD, so it is read from the text.
+        // If the parser saw a DOCTYPE that reading missed, stop here.
+        if (originalDocument.doctype && !findDoctype(text)) {
+            throw new Error('The DOCTYPE could not be read, so the document was left unchanged');
+        }
+        const originalSignature = JSON.stringify([internalSubset, xmlSemanticSignature(originalDocument)]);
         // Entity and character references (&quot;, &#169;, &#xA9; ...) are
         // kept as written: the serializer would otherwise turn them into the
         // characters they stand for. Their "&" travels through the round trip
@@ -132,27 +177,21 @@ export function formatXml(text: string, indent: number = 2): string {
 
         const indentText = ' '.repeat(Math.max(1, indent));
         const formatElement = (element: Element, depth: number): void => {
-            const children = Array.from(element.childNodes);
-            const hasMixedContent = preservesXmlSpace(element) || children.some(node =>
-                node.nodeType === Node.CDATA_SECTION_NODE
-                || (node.nodeType === Node.TEXT_NODE && (node.nodeValue ?? '').trim().length > 0)
-            );
+            const keepsText = hasTextContent(element);
 
-            for (const child of children) {
+            for (const child of Array.from(element.childNodes)) {
                 if (child.nodeType === Node.ELEMENT_NODE) {
                     formatElement(child as Element, depth + 1);
                 }
             }
 
-            // Adding indentation inside mixed content changes text semantics.
+            // Adding indentation next to text content changes text semantics.
             // Leave those nodes byte-for-byte as parsed and only pretty-print
-            // elements whose children are markup/whitespace only.
-            if (hasMixedContent) return;
+            // elements that hold markup with white space between it.
+            if (keepsText) return;
 
             for (const child of Array.from(element.childNodes)) {
-                if (child.nodeType === Node.TEXT_NODE && !(child.nodeValue ?? '').trim()) {
-                    element.removeChild(child);
-                }
+                if (child.nodeType === Node.TEXT_NODE) element.removeChild(child);
             }
 
             const structuralChildren = Array.from(element.childNodes);
@@ -175,7 +214,10 @@ export function formatXml(text: string, indent: number = 2): string {
             .join('\n');
         const restored = protect ? serialized.split(REFERENCE_MARK).join('&') : serialized;
         const output = declaration ? `${declaration}\n${restored}` : restored;
-        const outputSignature = JSON.stringify(xmlSemanticSignature(parseXmlDocument(output)));
+        const outputSignature = JSON.stringify([
+            findDoctype(output)?.internalSubset ?? null,
+            xmlSemanticSignature(parseXmlDocument(output)),
+        ]);
         if (outputSignature !== originalSignature) {
             throw new Error('Formatter round-trip changed the XML document semantics');
         }

@@ -39,6 +39,7 @@ const fake = vi.hoisted(() => {
             this.listeners.forEach(listener => listener());
         }
         pushEditOperations(_: unknown, edits: { range: Range; text: string }[]) { this.apply(edits); return null; }
+        pushStackElement() {}
     }
     const registry = new Map<string, Model>();
     const editors: Record<string, unknown>[] = [];
@@ -53,6 +54,7 @@ const fake = vi.hoisted(() => {
             MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
             setTheme: () => {},
             getModel: (uri: { value: string }) => registry.get(uri.value) ?? null,
+            getEditors: () => editors as unknown as { getModel: () => Model | null }[],
             createModel: (text: string, _language: string, uri: { value: string }) => {
                 const model = new Model(text, uri.value);
                 registry.set(uri.value, model);
@@ -99,7 +101,8 @@ const fake = vi.hoisted(() => {
 });
 
 vi.mock('../monaco-config', () => ({ default: fake.monaco }));
-vi.mock('../utils/editorModels', () => ({
+vi.mock('../utils/editorModels', async importOriginal => ({
+    ...await importOriginal<typeof import('../utils/editorModels')>(),
     modelUriForTab: (id: string) => `inmemory://tab/${id}`,
     getModelForTab: (id: string) => fake.registry.get(`inmemory://tab/${id}`) ?? null,
 }));
@@ -132,6 +135,23 @@ const buttonNamed = (host: HTMLElement, text: string) => [...host.querySelectorA
 const tabModel = (id: string) => fake.registry.get(`inmemory://tab/${id}`)!;
 
 describe('File Compare', () => {
+    it('turns link detection off on both sides', async () => {
+        setup(tab('a', 'one'), tab('b', 'two'));
+        await settle();
+        const editors = fake.editors as unknown as { options: { links?: boolean } }[];
+        expect(editors.map(e => e.options.links)).toEqual([false, false]);
+    });
+
+    it('compares the current text of a tab reloaded while no editor showed it', async () => {
+        // The tab's model is kept from before the reload (Markdown preview).
+        const kept = fake.monaco.editor.createModel('old\ntext', 'markdown', { value: 'inmemory://tab/a' });
+        const { edited } = setup(tab('a', 'new\ntext'), tab('b', 'new\ntext'));
+        await settle();
+        expect(tabModel('a')).toBe(kept);
+        expect(kept.getValue()).toBe('new\ntext');
+        expect(edited).not.toHaveBeenCalled();
+    });
+
     it('shows the changes, with filler keeping the sides level', async () => {
         const { host } = setup(tab('a', 'one\ntwo\nthree'), tab('b', 'one\nTWO\nthree\nfour'));
         await settle();
