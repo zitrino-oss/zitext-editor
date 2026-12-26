@@ -2402,6 +2402,11 @@ async fn get_last_session(app: tauri::AppHandle) -> Result<Vec<SessionFile>, Str
     if settings.last_session.is_empty() {
         return Ok(Vec::new());
     }
+    // The window was loaded again after a problem: these are its own tabs,
+    // whatever the user decided about the session before.
+    if SESSION_IS_OWN.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(settings.last_session);
+    }
 
     // Block until the startup session-restore prompt has resolved (or until
     // the no-prompt-needed path released waiters). On Skip, drop file-backed

@@ -53,7 +53,7 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
     const initializationStarted = useRef(false);
     // Crash snapshots start only once startup (including session restore)
     // has finished; an earlier snapshot would replace the stored session with
-    // a partial set of tabs.
+    // a partial set of tabs. The same goes for a late "Restore".
     const initializedRef = useRef(false);
     /** The files of a normal quit, while startup opens them again. */
     const reopeningRef = useRef<SessionFile[] | null>(null);
@@ -212,7 +212,14 @@ export function useEditorState(onRecentFilesChanged?: () => Promise<void> | void
         const openPaths = new Set(tabManager.tabs.map(t => t.path).filter(Boolean));
         const pending = session.filter(f => !f.is_untitled && !openPaths.has(f.path));
         if (pending.length === 0) return;
-        await restoreDiskEntries(pending, new Map());
+        // The stored session is the only copy of the unsaved text until all of
+        // it is in its tab: no snapshot may replace it, and a quit keeps it.
+        initializedRef.current = false;
+        try {
+            await restoreDiskEntries(pending, new Map());
+        } finally {
+            initializedRef.current = true;
+        }
         await fileManager.rebuildMenuOnce();
     };
 

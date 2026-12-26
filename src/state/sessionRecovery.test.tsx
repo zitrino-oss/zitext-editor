@@ -367,6 +367,25 @@ describe('What a quit leaves for the next launch', () => {
             unmount();
         }
     });
+
+    it('is the stored session while a late "Restore" is still bringing back unsaved text', async () => {
+        env.commands.set('get_last_session', []);
+        await start();
+        for (const name of ['a', 'b']) env.files.set(`/project/${name}.txt`, 'on disk');
+        env.readDelays.set('/project/b.txt', 200);
+        env.commands.set('get_last_session', [
+            dirtyEntry('/project/a.txt', 'unsaved a'), dirtyEntry('/project/b.txt', 'unsaved b'),
+        ]);
+        act(() => env.listeners.get('session-restore-late')!());
+        await waitUntil(() => state.current.tabs.some(t => t.title === 'a.txt'));
+        // Its text is not in the tab yet: it looks like a file without changes.
+        expect(state.current.tabs.some(t => t.isDirty)).toBe(false);
+        expect(state.current.beginClose()).toEqual({ keepSession: true });
+        act(() => state.current.cancelClose());
+
+        await waitUntil(() => state.current.tabs.filter(t => t.isDirty).length === 2);
+        await waitUntil(() => 'session' in state.current.beginClose());
+    });
 });
 
 describe('The macOS menu', () => {
