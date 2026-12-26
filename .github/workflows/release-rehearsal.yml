@@ -1,0 +1,214 @@
+name: Release rehearsal
+
+# Runs as much of a release as possible without a tag, without secrets, and
+# without publishing anything. Run it on main after changing the release
+# workflow, its scripts, or the Tauri version, and before tagging: the release
+# workflow itself only runs once a tag exists.
+#
+# It uses the same build workflow and the same scripts as release.yml, with
+# throwaway signing keys. Not covered: the Developer ID certificate,
+# notarization, build provenance, uploads, and the GitHub Release.
+#
+# The resulting installers can be downloaded from the run to try them out. They
+# are for testing only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-commit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # CI results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Verify CI passed for the commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')"
+
+  build:
+    uses: ./.github/workflows/build-installers.yml
+
+  sign-macos:
+    needs: build
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [arm64, x64]
+    outputs:
+      arm64: ${{ steps.checksums.outputs.arm64 }}
+      x64: ${{ steps.checksums.outputs.x64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-macos-${{ matrix.arch }}
+          path: unsigned
+
+      - name: Verify unsigned app
+        env:
+          CHECKSUMS: ${{ matrix.arch == 'arm64' && needs.build.outputs.macos-arm64 || needs.build.outputs.macos-x64 }}
+        run: bash scripts/release-files.sh verify unsigned
+
+      # "-" is an ad-hoc signature: macOS runs the app on the machine that built
+      # it, and blocks it elsewhere until the user allows it.
+      - name: Sign app and create disk image
+        run: |
+          VERSION="$(plutil -extract version raw -o - package.json)"
+          mkdir signed
+          bash scripts/package-macos.sh "unsigned/ZITEXT-macOS-$ARCH.app.tar.gz" "$ARCH" - "signed/ZITEXT-$VERSION-macOS-$ARCH.dmg"
+
+      - name: Record checksum
+        id: checksums
+        run: bash scripts/release-files.sh output "$ARCH" signed/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-macos-${{ matrix.arch }}
+          path: signed/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-windows:
+    needs: build
+    runs-on: windows-latest
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-windows
+          path: installers
+
+      - name: Verify unsigned installers
+        env:
+          CHECKSUMS: ${{ needs.build.outputs.windows }}
+        shell: bash
+        run: bash scripts/release-files.sh verify installers
+
+      - name: Sign and verify Windows installers with a throwaway certificate
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Release rehearsal' `
+            -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+          $password = [Guid]::NewGuid().ToString()
+          $pfx = Join-Path $env:RUNNER_TEMP 'rehearsal.pfx'
+          Export-PfxCertificate -Cert $cert -FilePath $pfx `
+            -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+          $env:WINDOWS_CERTIFICATE = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))
+          $env:WINDOWS_CERTIFICATE_PASSWORD = $password
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          ./scripts/sign-windows.ps1 "installers/ZITEXT-$version-Windows-x64.msi" "installers/ZITEXT-$version-Windows-x64.exe"
+
+      - name: Record checksums
+        id: checksums
+        shell: bash
+        run: bash scripts/release-files.sh output checksums installers/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-windows
+          path: installers/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-linux:
+    needs: build
+    runs-on: ubuntu-22.04
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-linux
+          path: installers
+
+      - name: Verify unsigned packages
+        env:
+          CHECKSUMS: ${{ needs.build.outputs.linux }}
+        run: bash scripts/release-files.sh verify installers
+
+      - name: GPG-sign Linux packages with a throwaway key
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          GPG_PASSPHRASE="$(openssl rand -hex 16)"
+          gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --quick-generate-key 'Release rehearsal' rsa3072 sign 1d
+          GPG_PRIVATE_KEY="$(gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --armor --export-secret-keys)"
+          export GPG_PASSPHRASE GPG_PRIVATE_KEY
+          bash scripts/sign-linux.sh "installers/ZITEXT-$VERSION-Linux-x64.AppImage" "installers/ZITEXT-$VERSION-Linux-amd64.deb"
+
+      - name: Record checksums
+        id: checksums
+        run: bash scripts/release-files.sh output checksums installers/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-linux
+          path: installers/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # What the publishing jobs of release.yml do before they upload anything.
+  verify-files:
+    needs: [sign-macos, sign-windows, sign-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download signed files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: signed-*
+          merge-multiple: true
+          path: release
+
+      - name: Verify signed files
+        env:
+          CHECKSUMS: |
+            ${{ needs.sign-macos.outputs.arm64 }}
+            ${{ needs.sign-macos.outputs.x64 }}
+            ${{ needs.sign-windows.outputs.checksums }}
+            ${{ needs.sign-linux.outputs.checksums }}
+        run: |
+          bash scripts/release-files.sh check-list "$(node -p "require('./package.json').version")"
+          bash scripts/release-files.sh verify release
+          bash scripts/release-files.sh sidecars release
+          (cd release && sha256sum -c ./*.sha256)

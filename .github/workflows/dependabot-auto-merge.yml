@@ -1,13 +1,17 @@
 name: Dependabot auto-merge
 
 # Enables auto-merge on Dependabot PRs. GitHub then merges each PR
-# automatically once the required status check ("Lint, type-check & build",
-# enforced by the protect-main-integrity ruleset) passes. Human PRs are
-# unaffected — they still require Code Owner review.
+# automatically once everything the branch rules of main require is there: the
+# required checks ("Lint, type-check & build" and "Rust format, check, test &
+# Clippy") and an approving Code Owner review.
 #
-# How review is satisfied: the protect-main-review ruleset lists Dependabot
-# and GitHub Actions as bypass actors, so these PRs skip the review
-# requirement while ALL integrity/CI rules still apply to them.
+# This workflow does not approve anything, and the merge is made by GitHub
+# Actions, which can't bypass the branch rules. So a Dependabot PR waits for a
+# maintainer's review like any other PR. Check the version changes in it before
+# approving: the approval is what merges it.
+#
+# A merge made this way does not trigger CI on main. Before releasing such a
+# commit, run CI by hand (see .github/workflows/README.md).
 #
 # Uses `pull_request` (not `pull_request_target`, which GitHub blocks on public
 # repos by default). For Dependabot PRs the token gets the write permissions

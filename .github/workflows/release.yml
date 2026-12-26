@@ -1,5 +1,12 @@
 name: Release Build
 
+# verify-commit ─► audit ─┐
+# dependency-audit ───────┴► build ─► sign-* ─┬► attest
+#                                             └► publish-downloads ─► publish-github-release
+#
+# The build jobs run third-party code and get no secrets. The jobs that hold
+# secrets run only this repository's own scripts, tools that are part of the
+# runner image, and checksum-verified downloads: never npm ci or cargo in them.
 on:
   push:
     tags:
@@ -12,31 +19,65 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
   # The tag name is passed through the environment (never interpolated directly
   # into shell/pwsh source) and validated before use.
   REF_NAME: ${{ github.ref_name }}
 
-# Least privilege by default: builds and R2 distribution need no repo write
-# access. Only the publish-github-release job elevates to contents: write (job
-# scoped) to attach installers to the GitHub Release.
+# Least privilege by default. A job that needs more declares it itself.
 permissions:
   contents: read
 
 jobs:
+  # ── Release commit ──────────────────────────────────────────────────
+  # A tag can point at any commit. Release only what was merged to main and
+  # passed CI, and find that out before a job gets a secret.
+  verify-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60 # waits for a CI run that is still going
+    permissions:
+      contents: read
+      actions: read # CI results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # main, to compare with
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Verify the commit is on main
+        run: |
+          COMMIT="$(git rev-parse --verify 'HEAD^{commit}')"
+          if ! git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main; then
+            echo "::error::$REF_NAME points at $COMMIT, which is not on the main branch. Merge it first, then tag the commit on main."
+            exit 1
+          fi
+          echo "$REF_NAME points at $COMMIT, which is on main."
+
+      - name: Verify CI passed for the commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-release-commit.mjs "$(git rev-parse --verify 'HEAD^{commit}')"
+
   # ── Dependency audit ────────────────────────────────────────────────
   # Installs and compiles third-party code, so it must never be given a
   # release secret. Keep it separate from the job below.
   dependency-audit:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
+          package-manager-cache: false
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
@@ -58,15 +99,17 @@ jobs:
   # Holds the release secrets: run only this repository's own scripts and
   # checksum-verified tools here (no npm ci, no cargo install).
   audit:
+    needs: verify-commit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Verify immutable release tag, versions, and signing credentials
         env:
@@ -103,74 +146,52 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
           VERSION="${REF_NAME#v}"
-          RCLONE_VERSION="v1.74.3"
-          RCLONE_ZIP="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          curl -fsSL -O "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_ZIP}"
-          echo "dbee7ccd7a5d617e4ed4cd4555c16669b511abfe8d31164f61be35ac9e999bd2  ${RCLONE_ZIP}" | sha256sum -c -
-          unzip -q "${RCLONE_ZIP}"
-
-          mkdir -p ~/.config/rclone
-          cat > ~/.config/rclone/rclone.conf <<RCLONE_EOF
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = ${R2_ACCESS_KEY_ID}
-          secret_access_key = ${R2_SECRET_ACCESS_KEY}
-          endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-          acl = public-read
-          no_check_bucket = true
-          RCLONE_EOF
-          sed -i 's/^          //' ~/.config/rclone/rclone.conf
-
-          RCLONE="rclone-${RCLONE_VERSION}-linux-amd64/rclone"
-          "$RCLONE" lsf "r2:$R2_BUCKET_NAME/" --files-only --include latest.json > r2-root-files.txt
+          bash scripts/setup-rclone.sh
+          rclone lsf "r2:$R2_BUCKET_NAME/" --files-only --include latest.json > r2-root-files.txt
           if grep -Fxq 'latest.json' r2-root-files.txt; then
-            "$RCLONE" cat "r2:$R2_BUCKET_NAME/latest.json" > current-latest.json
+            rclone cat "r2:$R2_BUCKET_NAME/latest.json" > current-latest.json
             node scripts/verify-release-version.mjs "$VERSION" current-latest.json
           fi
 
-  build-macos:
+  # ── Build ───────────────────────────────────────────────────────────
+  # Runs third-party code, so it gets no secrets. Never add a "secrets:" key.
+  build:
     needs: [audit, dependency-audit]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-installers.yml
+
+  # ── Sign ────────────────────────────────────────────────────────────
+  # Each job takes the files its build job produced, checks them against the
+  # checksums from that job, and gets the credentials of one platform only.
+  sign-macos:
+    needs: build
     runs-on: macos-latest
     strategy:
       matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    
+        arch: [arm64, x64]
+    # Each matrix job sets the output named after its own architecture.
+    outputs:
+      arm64: ${{ steps.checksums.outputs.arm64 }}
+      x64: ${{ steps.checksums.outputs.x64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: '22'
-          cache: 'npm'
+          persist-credentials: false
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: Download unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: 1.94.0
-          targets: ${{ matrix.target }}
+          name: unsigned-macos-${{ matrix.arch }}
+          path: unsigned
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Set version in tauri.conf.json
-        run: |
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
-          # Validate strict semver before use, and pass the value through the
-          # environment so it is never interpolated into the node -e source
-          # (prevents script injection via a crafted tag name / dispatch input).
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-            echo "Invalid version: $VERSION" >&2; exit 1
-          fi
-          APP_VERSION="$VERSION" node -e "
-            const fs = require('fs');
-            const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));
-            c.version = process.env.APP_VERSION;
-            fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(c, null, 2) + '\n');
-          "
+      - name: Verify unsigned app
+        env:
+          CHECKSUMS: ${{ matrix.arch == 'arm64' && needs.build.outputs.macos-arm64 || needs.build.outputs.macos-x64 }}
+        run: bash scripts/release-files.sh verify unsigned
 
       - name: Import Apple certificate
         env:
@@ -179,28 +200,25 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           # Create temporary keychain
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
           KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
-          
-          security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          
-          # Import certificate
-          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
-          security import certificate.p12 -k $KEYCHAIN_PATH -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          
-          # Set default keychain
-          security list-keychain -d user -s $KEYCHAIN_PATH
-          
-          rm certificate.p12
 
-          # The APPLE_SIGNING_IDENTITY secret isn't set, and current Tauri no
-          # longer auto-detects the identity from the keychain — without an
-          # explicit identity it codesigns with "" ("no identity found"), which
-          # is why this started failing. Resolve the Developer ID identity from
-          # the freshly imported certificate and hand it to the build step.
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Import certificate
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Set default keychain
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          rm "$RUNNER_TEMP/certificate.p12"
+
+          # The APPLE_SIGNING_IDENTITY secret isn't set, so take the Developer ID
+          # identity from the imported certificate and hand it to the next step.
           if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             APPLE_SIGNING_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
               | awk -F'"' '/Developer ID Application/{print $2; exit}')
@@ -213,27 +231,19 @@ jobs:
           echo "Using signing identity: $APPLE_SIGNING_IDENTITY"
           echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
 
-      - name: Build Tauri app
+      - name: Sign app and create disk image
         run: |
-          npm run tauri build -- --target ${{ matrix.target }}
+          DMG_PATH="signed/ZITEXT-${REF_NAME#v}-macOS-$ARCH.dmg"
+          mkdir signed
+          bash scripts/package-macos.sh "unsigned/ZITEXT-macOS-$ARCH.app.tar.gz" "$ARCH" "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+          echo "DMG_PATH=$DMG_PATH" >> "$GITHUB_ENV"
 
-      - name: Notarize macOS app
+      - name: Notarize disk image
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          # Find the DMG file
-          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            DMG_PATH=$(find src-tauri/target/${{ matrix.target }}/release/bundle/dmg -name "*.dmg" | head -n 1)
-            ARCH="arm64"
-          else
-            DMG_PATH=$(find src-tauri/target/${{ matrix.target }}/release/bundle/dmg -name "*.dmg" | head -n 1)
-            ARCH="x64"
-          fi
-          
-          echo "Found DMG: $DMG_PATH"
-          
           xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
@@ -242,110 +252,40 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
           spctl --assess --verbose=2 --type install "$DMG_PATH"
-          
-          # Rename file
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"  # Remove 'v' prefix if present
-          NEW_NAME="ZITEXT-${VERSION}-macOS-${ARCH}.dmg"
-          mv "$DMG_PATH" "src-tauri/target/${{ matrix.target }}/release/bundle/dmg/$NEW_NAME"
-          
-          echo "DMG_FILE=$NEW_NAME" >> $GITHUB_ENV
-          echo "DMG_PATH=src-tauri/target/${{ matrix.target }}/release/bundle/dmg/$NEW_NAME" >> $GITHUB_ENV
 
-      - name: Generate checksum
-        run: |
-          DMG_DIR=$(dirname "$DMG_PATH")
-          cd "$DMG_DIR"
-          shasum -a 256 "$DMG_FILE" > "${DMG_FILE}.sha256"
-          echo "SHA256_PATH=${DMG_DIR}/${DMG_FILE}.sha256" >> $GITHUB_ENV
-          echo "Checksum: $(cat ${DMG_FILE}.sha256)"
-
-      - name: Upload to Cloudflare R2
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          # Install pinned rclone with SHA-256 verification (supply-chain hardening)
-          RCLONE_VERSION="v1.74.3"
-          RCLONE_ZIP="rclone-${RCLONE_VERSION}-osx-arm64.zip"
-          curl -fsSL -O "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_ZIP}"
-          echo "33a435ab17023b686918ce9a3975aceb75fe1796c694f38f1993024be1f063f5  ${RCLONE_ZIP}" | shasum -a 256 -c -
-          unzip -q "${RCLONE_ZIP}"
-          sudo mkdir -p /usr/local/bin
-          sudo cp "rclone-${RCLONE_VERSION}-osx-arm64/rclone" /usr/local/bin/rclone
-          sudo chmod +x /usr/local/bin/rclone
-
-          # Configure rclone for R2
-          mkdir -p ~/.config/rclone
-          cat > ~/.config/rclone/rclone.conf <<RCLONE_EOF
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = ${R2_ACCESS_KEY_ID}
-          secret_access_key = ${R2_SECRET_ACCESS_KEY}
-          endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-          acl = public-read
-          no_check_bucket = true
-          RCLONE_EOF
-          sed -i '' 's/^          //' ~/.config/rclone/rclone.conf
-
-          # Get version
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
-
-          # Upload installer and its checksum
-          rclone copy "$DMG_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          rclone copy "$SHA256_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-
-          echo "✅ Uploaded $DMG_FILE and checksum to R2 bucket: $R2_BUCKET_NAME/v$VERSION/"
+      - name: Record checksum
+        id: checksums
+        run: bash scripts/release-files.sh output "$ARCH" signed/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: macos-${{ matrix.target }}
-          path: |
-            ${{ env.DMG_PATH }}
-            ${{ env.SHA256_PATH }}
+          name: signed-macos-${{ matrix.arch }}
+          path: signed/*
+          if-no-files-found: error
 
-  build-windows:
-    needs: [audit, dependency-audit]
+  sign-windows:
+    needs: build
     runs-on: windows-latest
-
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: '22'
-          cache: 'npm'
+          persist-credentials: false
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: Download unsigned installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: 1.94.0
+          name: unsigned-windows
+          path: installers
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Set version in tauri.conf.json
-        shell: pwsh
-        run: |
-          $version = "$env:REF_NAME"
-          $version = $version.TrimStart('v')
-          # Validate strict semver before writing it into the config.
-          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$') {
-            Write-Error "Invalid version: $version"; exit 1
-          }
-          $config = Get-Content "src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json
-          $config.version = $version
-          $config | ConvertTo-Json -Depth 100 | Set-Content "src-tauri\tauri.conf.json" -Encoding UTF8
-
-      - name: Build Tauri app
-        run: npm run tauri build
+      - name: Verify unsigned installers
+        env:
+          CHECKSUMS: ${{ needs.build.outputs.windows }}
+        shell: bash
+        run: bash scripts/release-files.sh verify installers
 
       - name: Sign and verify Windows installers
         env:
@@ -353,266 +293,131 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         shell: pwsh
         run: |
-          # Decode certificate
-          $cert = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
-          [IO.File]::WriteAllBytes("certificate.pfx", $cert)
-          
-          # Import certificate
-          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
-          Import-PfxCertificate -FilePath certificate.pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          $version = "$env:REF_NAME" -replace '^v', ''
+          ./scripts/sign-windows.ps1 "installers/ZITEXT-$version-Windows-x64.msi" "installers/ZITEXT-$version-Windows-x64.exe"
 
-          # The current signing certificate is self-signed, so its chain does not
-          # terminate in a publicly trusted root. `signtool verify /pa` below would
-          # therefore reject it. Trust the end-entity certificate on THIS runner only
-          # (LocalMachine Root + TrustedPublisher) so verification passes in-pipeline.
-          # NOTE: this grants no trust on end-user machines — installers remain
-          # self-signed and users will still see an "Unknown Publisher" prompt.
-          $pfxData = Get-PfxData -FilePath certificate.pfx -Password $password
-          $publicCert = $pfxData.EndEntityCertificates[0]
-          foreach ($storeName in @('Root','TrustedPublisher')) {
-            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName,'LocalMachine')
-            $store.Open('ReadWrite'); $store.Add($publicCert); $store.Close()
-          }
+      - name: Record checksums
+        id: checksums
+        shell: bash
+        run: bash scripts/release-files.sh output checksums installers/*
 
-          # Sign MSI and NSIS installer
-          $msi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" | Select-Object -First 1
-          $nsis = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*-setup.exe" | Select-Object -First 1
-
-          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse | Where-Object { $_.FullName -like "*x64*" } | Select-Object -Last 1
-
-          if (-not $msi -or -not $nsis -or -not $signtool) {
-            Write-Error "Required installer or signtool was not found"; exit 1
-          }
-          & $signtool.FullName sign /f certificate.pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 $msi.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName sign /f certificate.pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 $nsis.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName verify /pa /all $msi.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName verify /pa /all $nsis.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          
-          Remove-Item certificate.pfx
-
-      - name: Rename artifacts
-        shell: pwsh
-        run: |
-          $version = "$env:REF_NAME"
-          $version = $version.TrimStart('v')
-          
-          # Rename MSI
-          $msi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi" -Filter "*.msi" | Select-Object -First 1
-          if ($msi) {
-            $newMsiName = "ZITEXT-$version-Windows-x64.msi"
-            Rename-Item -Path $msi.FullName -NewName $newMsiName
-            echo "MSI_FILE=$newMsiName" >> $env:GITHUB_ENV
-            echo "MSI_PATH=src-tauri\target\release\bundle\msi\$newMsiName" >> $env:GITHUB_ENV
-          }
-          
-          # Rename NSIS installer (.exe)
-          $nsis = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*-setup.exe" | Select-Object -First 1
-          if ($nsis) {
-            $newExeName = "ZITEXT-$version-Windows-x64.exe"
-            Rename-Item -Path $nsis.FullName -NewName $newExeName
-            echo "EXE_FILE=$newExeName" >> $env:GITHUB_ENV
-            echo "EXE_PATH=src-tauri\target\release\bundle\nsis\$newExeName" >> $env:GITHUB_ENV
-          }
-
-      - name: Generate checksums
-        shell: pwsh
-        run: |
-          if ($env:MSI_PATH) {
-            $hash = (Get-FileHash $env:MSI_PATH -Algorithm SHA256).Hash.ToLower()
-            "$hash  $env:MSI_FILE" | Out-File "${env:MSI_PATH}.sha256" -Encoding ASCII
-            echo "MSI_SHA256_PATH=${env:MSI_PATH}.sha256" >> $env:GITHUB_ENV
-            Write-Host "MSI checksum: $hash  $env:MSI_FILE"
-          }
-          if ($env:EXE_PATH) {
-            $hash = (Get-FileHash $env:EXE_PATH -Algorithm SHA256).Hash.ToLower()
-            "$hash  $env:EXE_FILE" | Out-File "${env:EXE_PATH}.sha256" -Encoding ASCII
-            echo "EXE_SHA256_PATH=${env:EXE_PATH}.sha256" >> $env:GITHUB_ENV
-            Write-Host "EXE checksum: $hash  $env:EXE_FILE"
-          }
-
-      - name: Upload to Cloudflare R2
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-        shell: pwsh
-        run: |
-          # Install pinned rclone with SHA-256 verification (supply-chain hardening)
-          $rcloneVersion = "v1.74.3"
-          $rcloneZip = "rclone-$rcloneVersion-windows-amd64.zip"
-          $rcloneSha = "ecb0ed9006e0d1a693757007716a11dab6c2cde6dac3f2fd87da962eaa73d11d"
-          Invoke-WebRequest -Uri "https://downloads.rclone.org/$rcloneVersion/$rcloneZip" -OutFile "rclone.zip"
-          $actual = (Get-FileHash "rclone.zip" -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $rcloneSha) { Write-Error "rclone checksum mismatch: got $actual"; exit 1 }
-          Expand-Archive -Path "rclone.zip" -DestinationPath "." -Force
-          $rclonePath = Get-ChildItem -Path "." -Filter "rclone.exe" -Recurse | Select-Object -First 1
-
-          # Configure rclone
-          $configDir = "$env:APPDATA\rclone"
-          New-Item -ItemType Directory -Force -Path $configDir
-
-          $config = @"
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = $env:R2_ACCESS_KEY_ID
-          secret_access_key = $env:R2_SECRET_ACCESS_KEY
-          endpoint = https://$env:R2_ACCOUNT_ID.r2.cloudflarestorage.com
-          acl = public-read
-          no_check_bucket = true
-          "@
-
-          $config | Out-File -FilePath "$configDir\rclone.conf" -Encoding ASCII
-
-          # Get version
-          $version = "$env:REF_NAME"
-          $version = $version.TrimStart('v')
-
-          # Upload MSI and its checksum
-          if ($env:MSI_PATH) {
-            & $rclonePath.FullName copy $env:MSI_PATH "r2:$env:R2_BUCKET_NAME/v$version/" -v
-            & $rclonePath.FullName copy $env:MSI_SHA256_PATH "r2:$env:R2_BUCKET_NAME/v$version/" -v
-            Write-Host "✅ Uploaded $env:MSI_FILE and checksum to R2"
-          }
-
-          # Upload EXE and its checksum
-          if ($env:EXE_PATH) {
-            & $rclonePath.FullName copy $env:EXE_PATH "r2:$env:R2_BUCKET_NAME/v$version/" -v
-            & $rclonePath.FullName copy $env:EXE_SHA256_PATH "r2:$env:R2_BUCKET_NAME/v$version/" -v
-            Write-Host "✅ Uploaded $env:EXE_FILE and checksum to R2"
-          }
-
-      - name: Upload artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: windows-x64
-          path: |
-            ${{ env.MSI_PATH }}
-            ${{ env.EXE_PATH }}
-            ${{ env.MSI_SHA256_PATH }}
-            ${{ env.EXE_SHA256_PATH }}
+          name: signed-windows
+          path: installers/*
+          if-no-files-found: error
 
-  build-linux:
-    needs: [audit, dependency-audit]
-    # Pin to 22.04 so the resulting .deb links against glibc 2.35 and
-    # libwebkit2gtk-4.1 versions available on Ubuntu 22.04 LTS and newer.
-    # Building on ubuntu-latest (24.04) produces artifacts that fail to
-    # launch on older-but-supported distros.
+  sign-linux:
+    needs: build
     runs-on: ubuntu-22.04
-
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: '22'
-          cache: 'npm'
+          persist-credentials: false
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: Download unsigned packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: 1.94.0
+          name: unsigned-linux
+          path: installers
 
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libssl-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
+      - name: Verify unsigned packages
+        env:
+          CHECKSUMS: ${{ needs.build.outputs.linux }}
+        run: bash scripts/release-files.sh verify installers
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Set version in tauri.conf.json
-        run: |
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
-          # Validate strict semver before use, and pass the value through the
-          # environment so it is never interpolated into the node -e source
-          # (prevents script injection via a crafted tag name / dispatch input).
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-            echo "Invalid version: $VERSION" >&2; exit 1
-          fi
-          APP_VERSION="$VERSION" node -e "
-            const fs = require('fs');
-            const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));
-            c.version = process.env.APP_VERSION;
-            fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(c, null, 2) + '\n');
-          "
-
-      - name: Build Tauri app
-        run: npm run tauri build
-
-      - name: Rename artifacts
-        run: |
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
-
-          # Rename AppImage
-          APPIMAGE=$(find src-tauri/target/release/bundle/appimage -name "*.AppImage" | head -n 1)
-          test -n "$APPIMAGE" && test -f "$APPIMAGE" || { echo "AppImage artifact was not produced" >&2; exit 1; }
-          if [ -f "$APPIMAGE" ]; then
-            NEW_APPIMAGE="ZITEXT-${VERSION}-Linux-x64.AppImage"
-            mv "$APPIMAGE" "src-tauri/target/release/bundle/appimage/$NEW_APPIMAGE"
-            echo "APPIMAGE_FILE=$NEW_APPIMAGE" >> $GITHUB_ENV
-            echo "APPIMAGE_PATH=src-tauri/target/release/bundle/appimage/$NEW_APPIMAGE" >> $GITHUB_ENV
-          fi
-          
-          # Rename DEB
-          DEB=$(find src-tauri/target/release/bundle/deb -name "*.deb" | head -n 1)
-          test -n "$DEB" && test -f "$DEB" || { echo "DEB artifact was not produced" >&2; exit 1; }
-          if [ -f "$DEB" ]; then
-            NEW_DEB="ZITEXT-${VERSION}-Linux-amd64.deb"
-            mv "$DEB" "src-tauri/target/release/bundle/deb/$NEW_DEB"
-            echo "DEB_FILE=$NEW_DEB" >> $GITHUB_ENV
-            echo "DEB_PATH=src-tauri/target/release/bundle/deb/$NEW_DEB" >> $GITHUB_ENV
-          fi
-
-      - name: Generate checksums
-        run: |
-          if [ -f "$APPIMAGE_PATH" ]; then
-            (cd "$(dirname "$APPIMAGE_PATH")" && sha256sum "$APPIMAGE_FILE" > "${APPIMAGE_FILE}.sha256")
-            echo "APPIMAGE_SHA256_PATH=$(dirname "$APPIMAGE_PATH")/${APPIMAGE_FILE}.sha256" >> $GITHUB_ENV
-            echo "AppImage checksum: $(cat "$(dirname "$APPIMAGE_PATH")/${APPIMAGE_FILE}.sha256")"
-          fi
-          if [ -f "$DEB_PATH" ]; then
-            (cd "$(dirname "$DEB_PATH")" && sha256sum "$DEB_FILE" > "${DEB_FILE}.sha256")
-            echo "DEB_SHA256_PATH=$(dirname "$DEB_PATH")/${DEB_FILE}.sha256" >> $GITHUB_ENV
-            echo "DEB checksum: $(cat "$(dirname "$DEB_PATH")/${DEB_FILE}.sha256")"
-          fi
-
-      - name: GPG-sign Linux artifacts
+      - name: GPG-sign Linux packages
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
-          if [ -f "$APPIMAGE_PATH" ]; then
-            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-              --detach-sign --armor "$APPIMAGE_PATH"
-            echo "APPIMAGE_SIG_PATH=${APPIMAGE_PATH}.asc" >> $GITHUB_ENV
-            gpg --verify "${APPIMAGE_PATH}.asc" "$APPIMAGE_PATH"
-          fi
-          if [ -f "$DEB_PATH" ]; then
-            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-              --detach-sign --armor "$DEB_PATH"
-            echo "DEB_SIG_PATH=${DEB_PATH}.asc" >> $GITHUB_ENV
-            gpg --verify "${DEB_PATH}.asc" "$DEB_PATH"
-          fi
+          VERSION="${REF_NAME#v}"
+          bash scripts/sign-linux.sh "installers/ZITEXT-$VERSION-Linux-x64.AppImage" "installers/ZITEXT-$VERSION-Linux-amd64.deb"
+
+      - name: Record checksums
+        id: checksums
+        run: bash scripts/release-files.sh output checksums installers/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-linux
+          path: installers/*
+          if-no-files-found: error
+
+  # ── Build provenance ────────────────────────────────────────────────
+  # Publishes a signed statement that these files came out of this workflow run.
+  # It is recorded on GitHub, not in the files. Publishing does not wait for it:
+  # if it fails, the release is still complete, and re-running this job adds the
+  # statement.
+  attest:
+    needs: [sign-macos, sign-windows, sign-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # identifies this run to the signing service
+      attestations: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: List the installers
+        env:
+          CHECKSUMS: |
+            ${{ needs.sign-macos.outputs.arm64 }}
+            ${{ needs.sign-macos.outputs.x64 }}
+            ${{ needs.sign-windows.outputs.checksums }}
+            ${{ needs.sign-linux.outputs.checksums }}
+        run: |
+          bash scripts/release-files.sh check-list "${REF_NAME#v}" > installers.txt
+          cat installers.txt
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: installers.txt
+
+  # ── Publish downloads ───────────────────────────────────────────────
+  # Uploads every installer to R2 and then latest.json, so the website and the
+  # in-app update checker never point at a file that isn't there yet.
+  publish-downloads:
+    needs: [sign-macos, sign-windows, sign-linux]
+    runs-on: ubuntu-latest
+    env:
+      CHECKSUMS: |
+        ${{ needs.sign-macos.outputs.arm64 }}
+        ${{ needs.sign-macos.outputs.x64 }}
+        ${{ needs.sign-windows.outputs.checksums }}
+        ${{ needs.sign-linux.outputs.checksums }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Download signed files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: signed-*
+          merge-multiple: true
+          path: release
+
+      - name: Verify signed files
+        run: |
+          bash scripts/release-files.sh check-list "${REF_NAME#v}"
+          bash scripts/release-files.sh verify release
+          bash scripts/release-files.sh sidecars release
 
       - name: Upload to Cloudflare R2
         env:
@@ -621,90 +426,17 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
-          # Install pinned rclone with SHA-256 verification (supply-chain hardening)
-          RCLONE_VERSION="v1.74.3"
-          RCLONE_ZIP="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          curl -fsSL -O "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_ZIP}"
-          echo "dbee7ccd7a5d617e4ed4cd4555c16669b511abfe8d31164f61be35ac9e999bd2  ${RCLONE_ZIP}" | sha256sum -c -
-          unzip -q "${RCLONE_ZIP}"
-          sudo mkdir -p /usr/local/bin
-          sudo cp "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
-          sudo chmod +x /usr/local/bin/rclone
+          VERSION="${REF_NAME#v}"
+          bash scripts/setup-rclone.sh
+          for FILE in release/*; do
+            rclone copy "$FILE" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
+          done
 
-          # Configure rclone
-          mkdir -p ~/.config/rclone
-          cat > ~/.config/rclone/rclone.conf <<RCLONE_EOF
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = ${R2_ACCESS_KEY_ID}
-          secret_access_key = ${R2_SECRET_ACCESS_KEY}
-          endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-          acl = public-read
-          no_check_bucket = true
-          RCLONE_EOF
-          sed -i 's/^          //' ~/.config/rclone/rclone.conf
-
-          # Get version
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
-
-          # Upload AppImage, checksum, and GPG signature
-          if [ -f "$APPIMAGE_PATH" ]; then
-            rclone copy "$APPIMAGE_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-          if [ -n "$APPIMAGE_SHA256_PATH" ] && [ -f "$APPIMAGE_SHA256_PATH" ]; then
-            rclone copy "$APPIMAGE_SHA256_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-          if [ -n "$APPIMAGE_SIG_PATH" ] && [ -f "$APPIMAGE_SIG_PATH" ]; then
-            rclone copy "$APPIMAGE_SIG_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-
-          # Upload DEB, checksum, and GPG signature
-          if [ -f "$DEB_PATH" ]; then
-            rclone copy "$DEB_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-          if [ -n "$DEB_SHA256_PATH" ] && [ -f "$DEB_SHA256_PATH" ]; then
-            rclone copy "$DEB_SHA256_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-          if [ -n "$DEB_SIG_PATH" ] && [ -f "$DEB_SIG_PATH" ]; then
-            rclone copy "$DEB_SIG_PATH" "r2:$R2_BUCKET_NAME/v$VERSION/" -v
-          fi
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: linux-x64
-          path: |
-            ${{ env.APPIMAGE_PATH }}
-            ${{ env.DEB_PATH }}
-            ${{ env.APPIMAGE_SHA256_PATH }}
-            ${{ env.DEB_SHA256_PATH }}
-            ${{ env.APPIMAGE_SIG_PATH }}
-            ${{ env.DEB_SIG_PATH }}
-
-  # ── Publish release manifest ──────────────────────────────────────────
-  # Runs after all platform builds complete.
-  # Uploads latest.json to the R2 root so the website and in-app update
-  # checker always have an authoritative, version-agnostic pointer to the
-  # current release without any manual edits to the website code.
-  publish-manifest:
-    needs: [build-macos, build-windows, build-linux]
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Generate and publish latest.json
+      - name: Publish latest.json
         env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
-          VERSION="$REF_NAME"
-          VERSION="${VERSION#v}"
+          VERSION="${REF_NAME#v}"
           RELEASE_DATE=$(date -u +"%Y-%m-%d")
 
           cat > latest.json <<JSON_EOF
@@ -721,30 +453,6 @@ jobs:
             }
           }
           JSON_EOF
-          sed -i 's/^          //' latest.json
-
-          # Install pinned rclone with SHA-256 verification (supply-chain hardening)
-          RCLONE_VERSION="v1.74.3"
-          RCLONE_ZIP="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          curl -fsSL -O "https://downloads.rclone.org/${RCLONE_VERSION}/${RCLONE_ZIP}"
-          echo "dbee7ccd7a5d617e4ed4cd4555c16669b511abfe8d31164f61be35ac9e999bd2  ${RCLONE_ZIP}" | sha256sum -c -
-          unzip -q "${RCLONE_ZIP}"
-          sudo mkdir -p /usr/local/bin
-          sudo cp "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
-          sudo chmod +x /usr/local/bin/rclone
-
-          mkdir -p ~/.config/rclone
-          cat > ~/.config/rclone/rclone.conf <<RCLONE_EOF
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = ${R2_ACCESS_KEY_ID}
-          secret_access_key = ${R2_SECRET_ACCESS_KEY}
-          endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-          acl = public-read
-          no_check_bucket = true
-          RCLONE_EOF
-          sed -i 's/^          //' ~/.config/rclone/rclone.conf
 
           # Fail closed if this tag is not strictly newer than the currently
           # published manifest. The workflow-level concurrency guard prevents
@@ -763,14 +471,14 @@ jobs:
           echo "✅ Published latest.json for v$VERSION"
 
   # ── Publish GitHub Release ────────────────────────────────────────────
-  # Attaches the already-built installers (+ checksums) to a GitHub Release so
+  # Attaches the already-published installers (+ checksums) to a GitHub Release so
   # GitHub and Cloudflare R2 stay in sync automatically on every tag. Runs ONLY
   # for immutable v* tag pushes. The tag already exists (it triggered this run),
   # so no tag is created here and tag-protection rules are not involved.
   publish-github-release:
-    # The manifest job performs the shared monotonic version guard. Depending
+    # publish-downloads performs the shared monotonic version guard. Depending
     # on it prevents an older tag from regressing GitHub's --latest pointer.
-    needs: [build-macos, build-windows, build-linux, publish-manifest]
+    needs: [sign-macos, sign-windows, sign-linux, publish-downloads]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -778,18 +486,27 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Download build artifacts
+      - name: Download signed files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: dist
+          pattern: signed-*
+          merge-multiple: true
+          path: release
 
-      - name: Assemble release assets
+      - name: Verify signed files
+        env:
+          CHECKSUMS: |
+            ${{ needs.sign-macos.outputs.arm64 }}
+            ${{ needs.sign-macos.outputs.x64 }}
+            ${{ needs.sign-windows.outputs.checksums }}
+            ${{ needs.sign-linux.outputs.checksums }}
         run: |
-          mkdir -p release
-          # Flatten every built installer + checksum out of the per-job artifact dirs.
-          find dist -type f -name 'ZITEXT-*' -exec cp {} release/ \;
-          echo "Release assets:"; ls -la release
+          bash scripts/release-files.sh check-list "${REF_NAME#v}"
+          bash scripts/release-files.sh verify release
+          bash scripts/release-files.sh sidecars release
 
       - name: Extract changelog notes
         run: |

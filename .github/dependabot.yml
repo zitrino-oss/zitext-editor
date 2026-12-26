@@ -1,10 +1,16 @@
 version: 2
+# The cooldown of every entry keeps a new version out until it has been public
+# for a week, because a compromised release is usually noticed and withdrawn
+# within days. It applies to version updates only: Dependabot opens security
+# updates right away.
 updates:
   # Frontend dependencies (npm)
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -49,6 +55,8 @@ updates:
     directory: "/src-tauri"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -73,6 +81,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "dependencies"
       - "github-actions"
