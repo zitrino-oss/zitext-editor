@@ -67,11 +67,20 @@ fn commands_work_in_the_app_sandbox() {
     for number in 0..MANY {
         fs::write(project.join(format!("{number}.txt")), "inside").unwrap();
     }
-    let mut chosen = vec![project, place.join("new.txt"), place.join("new.log")];
-    for name in ["opened.txt", "replaced.txt", "moved.txt", "old.log"] {
+    let mut chosen = vec![project];
+    chosen.extend(["new.txt", "new.log", "failed.txt"].map(|name| place.join(name)));
+    for name in [
+        "opened.txt",
+        "locked.txt",
+        "replaced.txt",
+        "moved.txt",
+        "old.log",
+    ] {
         fs::write(place.join(name), "a longer text from before\n").unwrap();
         chosen.push(place.join(name));
     }
+    let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o440);
+    fs::set_permissions(place.join("locked.txt"), read_only).unwrap();
     fs::write(place.join("private.txt"), "never chosen").unwrap();
     let tokens: Vec<String> = chosen.iter().map(|path| token_for(path)).collect();
 
@@ -85,13 +94,17 @@ fn commands_work_in_the_app_sandbox() {
     start("first", &tokens.join("\n"));
     assert_eq!(fs::read(place.join("new.txt")).unwrap(), b"saved as");
     assert_eq!(fs::read(place.join("opened.txt")).unwrap(), b"saved");
+    assert_eq!(fs::read(place.join("locked.txt")).unwrap(), b"replaced");
+    let mode =
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(place.join("locked.txt")).unwrap());
+    assert_eq!(mode & 0o777, 0o440);
     for name in ["new.log", "old.log"] {
         assert_eq!(fs::read(place.join(name)).unwrap(), b"inside", "{name}");
     }
 
     // macOS marks files made by a sandboxed app like downloads, which keeps
     // scripts from being opened. An entitlement prevents it.
-    for name in ["new.txt", "opened.txt", "new.log", "old.log"] {
+    for name in ["new.txt", "opened.txt", "locked.txt", "new.log", "old.log"] {
         let marks = Command::new("/usr/bin/xattr")
             .arg(place.join(name))
             .output();
@@ -147,6 +160,21 @@ fn read(path: &Path) -> Result<String, String> {
     read.map(|file| file.content)
 }
 
+/// Saves like the editor: over the version it has seen, if there is one.
+fn write(path: &Path, text: &str) {
+    let seen = tauri::async_runtime::block_on(read_file_content(clean_path(path.into()))).ok();
+    write_file_content_sync(
+        authorize_path(path.to_str().unwrap()).unwrap(),
+        text.to_string(),
+        None,
+        seen.as_ref().map(|file| file.modified),
+        seen.as_ref().map(|file| file.size),
+        seen.map(|file| file.hash),
+        true,
+    )
+    .unwrap();
+}
+
 fn many(place: &Path) -> Vec<PathBuf> {
     let file = |number| place.join(format!("project/{number}.txt"));
     (0..MANY).map(file).collect()
@@ -166,6 +194,7 @@ fn first_run(place: &Path) {
     grant_folder(&place.join("project"));
     for name in [
         "opened.txt",
+        "locked.txt",
         "new.txt",
         "new.log",
         "old.log",
@@ -175,8 +204,9 @@ fn first_run(place: &Path) {
         grant_file(&place.join(name));
     }
 
-    atomic_write_file(&opened, b"saved", None).unwrap();
-    atomic_write_file(&place.join("new.txt"), b"saved as", None).unwrap();
+    write(&opened, "saved");
+    write(&place.join("locked.txt"), "replaced");
+    write(&place.join("new.txt"), "saved as");
     assert_eq!(read(&place.join("new.txt")).unwrap(), "saved as");
 
     let log = clean_path(place.join("project/0.txt"));
@@ -188,6 +218,14 @@ fn first_run(place: &Path) {
         large_file::export_sync(log.id, &out, all).unwrap();
         assert_eq!(read(&place.join(name)).unwrap(), "inside", "{name}");
     }
+
+    // A save that fails takes the file it made away again.
+    let failed = place.join("failed.txt");
+    let folder_of_it = save::DocumentFolder::open(&failed, |_| true).unwrap();
+    let unfinished = folder_of_it.create_temp_or_document(false).unwrap();
+    assert!(failed.exists());
+    drop(unfinished);
+    assert!(!failed.exists());
 
     // The reason for RENAME_NEEDS_FOLDER.
     rename_granted_file(&opened, &place.join("renamed.txt"), true).unwrap_err();
@@ -237,16 +275,16 @@ fn second_run(place: &Path) {
     assert!(grant_stored_file(&opened));
     assert!(grant_stored_file(&opened), "asked for twice");
     assert_eq!(read(&opened).unwrap(), "saved");
-    atomic_write_file(&opened, b"saved again", None).unwrap();
+    write(&opened, "saved again");
 
     let replaced = place.join("replaced.txt");
     assert!(grant_stored_file(&replaced));
     assert_eq!(read(&replaced).unwrap(), "theirs");
-    atomic_write_file(&replaced, b"ours", None).unwrap();
+    write(&replaced, "ours");
 
     assert!(grant_stored_folder(&place.join("project")));
     assert_eq!(fs::read_dir(place.join("project")).unwrap().count(), MANY);
-    atomic_write_file(&place.join("project/new.txt"), b"made", None).unwrap();
+    write(&place.join("project/new.txt"), "made");
 
     for name in ["private.txt", "moved.txt", "elsewhere.txt"] {
         let path = place.join(name);

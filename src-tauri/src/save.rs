@@ -235,7 +235,16 @@ impl DocumentFolder {
             // The folder does not allow new files, but the document itself may
             // still be writable (shared folders with per-file permissions).
             (Err(error), Some(original)) if error.kind() == ErrorKind::PermissionDenied => {
-                return self.write_in_place(original, bytes);
+                match self.open_for_overwrite() {
+                    Ok(file) => return self.overwrite(original, file, bytes),
+                    // A read-only file the user agreed to replace. The macOS
+                    // sandbox lets a file from elsewhere take its place.
+                    #[cfg(unix)]
+                    Err(refused) if refused.kind() == ErrorKind::PermissionDenied => self
+                        .create_temp_in_app_folder()
+                        .map_err(|_| not_writable(&refused))?,
+                    Err(error) => return Err(not_writable(&error)),
+                }
             }
             #[cfg(unix)]
             (Err(error), None) if error.kind() == ErrorKind::PermissionDenied => {
@@ -311,6 +320,8 @@ impl DocumentFolder {
         if !temp.is_document {
             let from = temp.path.file_name().unwrap_or_default();
             rename_at(&temp.folder, from, &self.handle, &self.name)?;
+        } else if !temp.has_its_name()? {
+            return Err(io::Error::other("another program has replaced it"));
         }
         // The temporary name is gone, so there is nothing left to clean up.
         temp.done = true;
@@ -810,12 +821,16 @@ impl TempFile {
     }
 
     fn remove(&self) -> io::Result<()> {
-        let name = self.path.file_name().unwrap_or_default();
-        // Another program can have put its own file under a document's name.
-        if self.is_document && status_at(&self.folder, name)?.id != status_of(&self.file)?.id {
+        if self.is_document && !self.has_its_name()? {
             return Ok(());
         }
-        remove_at(&self.folder, name, 0)
+        remove_at(&self.folder, self.path.file_name().unwrap_or_default(), 0)
+    }
+
+    /// False when another program has put its own file under this name.
+    fn has_its_name(&self) -> io::Result<bool> {
+        let name = self.path.file_name().unwrap_or_default();
+        Ok(status_at(&self.folder, name)?.id == status_of(&self.file)?.id)
     }
 }
 #[cfg(not(unix))]
@@ -1704,7 +1719,7 @@ mod tests {
         let unfinished = folder.create_document().unwrap();
         fs::remove_file(&new).unwrap();
         fs::write(&new, b"theirs").unwrap();
-        drop(unfinished);
+        assert!(folder.publish(unfinished).is_err());
         assert_eq!(fs::read(&new).unwrap(), b"theirs");
 
         fs::remove_file(&new).unwrap();
