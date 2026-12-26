@@ -4,6 +4,7 @@ import { editor } from 'monaco-editor';
 import { copySelection, cutSelection, pasteFromClipboard } from '../utils/editorCommands';
 import { isMac } from '../utils/shortcuts';
 import { initialModelText } from '../utils/initialModelText';
+import { syncKeptModel } from '../utils/editorModels';
 import '../monaco-config'; // Configure Monaco workers
 
 interface EditorPanelProps {
@@ -194,6 +195,8 @@ export function EditorPanel({
     onSelectionChangeRef.current = onSelectionChange;
     onEditorReadyRef.current = onEditorReady;
     onFocusRef.current = onFocus;
+    const contentRef = useRef(content);
+    contentRef.current = content;
     const allowJsonCommentsRef = useRef(allowJsonComments ?? false);
     allowJsonCommentsRef.current = allowJsonComments ?? false;
 
@@ -397,6 +400,12 @@ export function EditorPanel({
         // Keybinding overrides (Find / Replace) are registered in the useEffect above,
         // which fires once isEditorReady becomes true.
         setIsEditorReady(true);
+
+        // The wrapper reuses a kept model as it is and updates it only when
+        // `value` changes later. This runs before the wrapper listens for
+        // changes, so catching up is not reported as an edit.
+        const model = editor.getModel();
+        if (model) syncKeptModel(model, contentRef.current, editor);
 
         editor.setPosition({ lineNumber: cursorLine, column: cursorColumn });
         editor.setScrollPosition({ scrollTop, scrollLeft });

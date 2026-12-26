@@ -44,7 +44,7 @@ import {
     redo, selectAll, toggleLineComment, undo,
 } from './utils/editorCommands';
 import monaco, { ZITEXT_THEME, defineEditorTheme } from './monaco-config';
-import { getModelForTab, modelUriForTab } from './utils/editorModels';
+import { getModelForTab, modelUriForTab, syncKeptModel } from './utils/editorModels';
 import { initialModelText } from './utils/initialModelText';
 import { fileWatcher } from './utils/fileWatcher';
 import { markOpenListenersReady } from './utils/openRequests';
@@ -623,7 +623,10 @@ function App() {
 
         const uri = modelUriForTab(tabId);
         let model = getModelForTab(tabId);
-        if (!model) {
+        if (model) {
+            // Shown as a preview, the tab can be newer than its model.
+            syncKeptModel(model, getTabContent(tabId) ?? tab.content);
+        } else {
             model = monaco.editor.createModel(initialModelText(tab.content), tab.language, monaco.Uri.parse(uri));
         }
 
@@ -654,7 +657,7 @@ function App() {
         } finally {
             temporaryEditor?.dispose();
         }
-    }, [tabs, leftEditorInstance, rightEditorInstance, updateTabContentAndAutosave]);
+    }, [tabs, leftEditorInstance, rightEditorInstance, updateTabContentAndAutosave, getTabContent]);
 
     const handleSave = useCallback(async (tabId: string): Promise<boolean> => {
         let contentOverride: string | undefined;
