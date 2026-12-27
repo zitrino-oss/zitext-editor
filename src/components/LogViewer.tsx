@@ -238,6 +238,12 @@ export function LogViewer({ path, visible, fontFamily, fontSize, onRegisterComma
             if (id === null || stopped) return;
             try {
                 const next = followLive ? await largeFileApi.refresh(id) : await largeFileApi.status(id);
+                // Read before any state is set: setStatus runs this effect
+                // again, which stops this poll, so an answer that came later
+                // was dropped and the filter never seemed to finish.
+                const filter = filterActive && !stopped
+                    ? await largeFileApi.filterStatus(id).catch(() => null)
+                    : null;
                 if (stopped) return;
                 const previous = statusRef.current;
                 if (previous && next.rotations !== previous.rotations) {
@@ -250,10 +256,7 @@ export function LogViewer({ path, visible, fontFamily, fontSize, onRegisterComma
                     setNotice('The file was deleted or moved. Showing what was already read.');
                 }
                 setStatus(next);
-                if (filterActive) {
-                    const filter = await largeFileApi.filterStatus(id);
-                    if (!stopped) setFilterStatus(filter);
-                }
+                if (filter) setFilterStatus(filter);
             } catch {
                 // The next tick tries again.
             }
