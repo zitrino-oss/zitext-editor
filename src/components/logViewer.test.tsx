@@ -19,6 +19,8 @@ const fake = vi.hoisted(() => {
         calls: [] as [string, Record<string, unknown>][],
         saveTo: '/out/export.log' as string | null,
         filterError: null as string | null,
+        /** The filter is still running when it is set, and its status takes a moment to arrive. */
+        slowFilter: false,
     };
     const test = (rule: FakeRule, text: string) => rule.regex
         ? new RegExp(rule.pattern, rule.caseSensitive ? '' : 'i').test(text)
@@ -44,9 +46,11 @@ const fake = vi.hoisted(() => {
                     const includes = f.include.length === 0 || (f.matchAll ? f.include.every(r => test(r, text)) : f.include.some(r => test(r, text)));
                     return includes && !f.exclude.some(r => test(r, text)) ? [n] : [];
                 }) : [];
-                return filterStatus();
+                return state.slowFilter ? { ...filterStatus(), matched: 0, scannedLines: 0, done: false } : filterStatus();
             }
-            case 'large_file_filter_status': return filterStatus();
+            case 'large_file_filter_status':
+                if (state.slowFilter) await new Promise(resolve => setTimeout(resolve, 20));
+                return filterStatus();
             case 'large_file_filtered_lines': {
                 const start = args.start as number;
                 return state.matches.slice(start, start + (args.count as number)).map(line);
@@ -102,6 +106,7 @@ beforeEach(() => {
     fake.state.filter = null;
     fake.state.matches = [];
     fake.state.filterError = null;
+    fake.state.slowFilter = false;
     fake.state.calls = [];
     fake.invoke.mockClear();
 });
@@ -270,6 +275,23 @@ describe('Large File / Log viewer', () => {
         typeInto(input(host, 'Keyword to highlight'), 'event 7');
         await act(async () => { button(host, 'Add').click(); });
         expect([...host.querySelectorAll('.log-hl-custom1')].map(e => e.textContent)).toContain('event 7');
+    });
+
+    it('shows the result of a filter that was still running when it was set', async () => {
+        vi.useFakeTimers();
+        fake.state.slowFilter = true;
+        const { host } = await render();
+        typeInto(input(host, 'Filter text'), 'ERROR');
+        act(() => button(host, 'Add filter').click());
+        await flush();
+        expect(host.textContent).toContain('0 matching (filtering');
+
+        // Separate steps, so the page renders between the two answers of a poll.
+        for (let i = 0; i < 10; i++) await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+        await flush();
+        expect(host.textContent).toContain('100 matching');
+        expect(host.textContent).not.toContain('filtering');
+        expect(rowNumbers(host).slice(0, 3)).toEqual(['1', '11', '21']);
     });
 
     it('says when a filter stopped at its limit', async () => {
