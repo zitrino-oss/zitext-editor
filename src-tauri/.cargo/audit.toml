@@ -13,7 +13,18 @@
 # untrusted runtime input, so the DoS vectors do not apply. wayland-scanner
 # pins `quick-xml = "^0.39"` and cannot take 0.41 until upstream updates.
 # Remove these two once wayland-scanner bumps its quick-xml requirement.
+#
+# RUSTSEC-2026-0724: zbus < 6.9.0 stops reading from D-Bus after a message with
+# an unknown header field (local denial of service, medium). Linux only.
+# zbus 5.14.0 comes in through tauri-plugin-single-instance and
+# tauri-plugin-opener, whose latest versions (2.5.5 and 2.7.3) still require
+# zbus 5. ZITEXT uses it only to pass a second launch to the open window; the
+# opener plugin needs it only to show a file in its folder, which ZITEXT
+# doesn't do. At worst, starting ZITEXT again (such as opening a file from the
+# file manager) hangs or fails until the open window is closed.
+# Remove this once both plugins accept zbus 6.9.0 or later.
 ignore = [
   "RUSTSEC-2026-0194",
   "RUSTSEC-2026-0195",
+  "RUSTSEC-2026-0724",
 ]
