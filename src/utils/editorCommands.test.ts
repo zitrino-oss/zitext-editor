@@ -21,7 +21,7 @@ vi.mock('@tauri-apps/plugin-clipboard-manager', () => clipboard);
 
 import * as monaco from 'monaco-editor';
 import type { editor } from 'monaco-editor';
-import { copySelection, cutSelection, pasteFromClipboard } from './editorCommands';
+import { copySelection, cutSelection, pasteFromClipboard, selectAllInFocusedField } from './editorCommands';
 
 const models: editor.ITextModel[] = [];
 afterEach(() => { models.splice(0).forEach(m => m.dispose()); vi.clearAllMocks(); });
@@ -186,5 +186,28 @@ describe('paste', () => {
         await pasteFromClipboard(ed);
         expect(clipboard.readText).not.toHaveBeenCalled();
         expect(m.getValue()).toBe('read only');
+    });
+});
+
+describe('select all in the focused field', () => {
+    afterEach(() => { document.body.innerHTML = ''; });
+
+    it('selects the text of a focused input', () => {
+        document.body.innerHTML = '<input value="needle">';
+        const field = document.querySelector('input')!;
+        field.focus();
+        field.setSelectionRange(0, 0);
+        expect(selectAllInFocusedField()).toBe(true);
+        expect([field.selectionStart, field.selectionEnd]).toEqual([0, 6]);
+    });
+
+    it("leaves Monaco's hidden textarea to the editor", () => {
+        document.body.innerHTML = '<div class="monaco-editor"><textarea>line</textarea></div>';
+        document.querySelector('textarea')!.focus();
+        expect(selectAllInFocusedField()).toBe(false);
+    });
+
+    it('does nothing when no field has focus', () => {
+        expect(selectAllInFocusedField()).toBe(false);
     });
 });

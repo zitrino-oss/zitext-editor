@@ -3711,6 +3711,12 @@ fn menu_accelerator(binding: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Text for a native menu item. A single `&` marks a mnemonic and is dropped
+/// from the label; `&&` shows one.
+fn menu_label(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
 /// Builds the native app menu — used on all desktop platforms so file dialogs
 /// can be triggered via real menu/keyboard gestures rather than purely from
 /// the renderer. The menu is the canonical entry point; `request_menu_action`
@@ -3806,7 +3812,8 @@ fn build_app_menu(
 
             // Create menu item with unique ID
             let menu_id = format!("recent:{}", file_path);
-            let m_recent = MenuItem::with_id(handle, &menu_id, file_name, true, None::<&str>)?;
+            let m_recent =
+                MenuItem::with_id(handle, &menu_id, menu_label(file_name), true, None::<&str>)?;
             recent_menu.append(&m_recent)?;
         }
 
@@ -3843,12 +3850,20 @@ fn build_app_menu(
     edit_menu.append(&PredefinedMenuItem::cut(handle, None)?)?;
     edit_menu.append(&PredefinedMenuItem::copy(handle, None)?)?;
     edit_menu.append(&PredefinedMenuItem::paste(handle, None)?)?;
-    edit_menu.append(&PredefinedMenuItem::select_all(handle, None)?)?;
+    // Not the predefined item: that selects Monaco's hidden text box, not the
+    // document. The renderer picks the editor or the focused text field.
+    edit_menu.append(&MenuItem::with_id(
+        handle,
+        "select_all",
+        "Select All",
+        true,
+        Some("CmdOrCtrl+A"),
+    )?)?;
     edit_menu.append(&PredefinedMenuItem::separator(handle)?)?;
     let m_find = shortcut_item("find", "Find...", "find", Some("CmdOrCtrl+F"))?;
     let m_replace = shortcut_item(
         "replace",
-        "Find & Replace...",
+        &menu_label("Find & Replace..."),
         "replace",
         // Cmd+H is Hide on macOS.
         Some(if cfg!(target_os = "macos") {
@@ -8114,6 +8129,13 @@ mod tests {
         );
         // 512 characters of context, two of which are not emoji.
         assert_eq!(start, 510 * 2 + 2);
+    }
+
+    #[test]
+    fn menu_labels_keep_their_ampersands() {
+        assert_eq!(menu_label("Find & Replace..."), "Find && Replace...");
+        assert_eq!(menu_label("R&D.txt"), "R&&D.txt");
+        assert_eq!(menu_label("notes.txt"), "notes.txt");
     }
 
     #[test]

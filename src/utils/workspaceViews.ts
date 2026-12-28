@@ -56,6 +56,8 @@ export interface ViewCommands {
     find?: () => void;
     goToLine?: () => void;
     save?: () => void;
+    /** Select All, for a view without an editor. */
+    selectAll?: () => void;
     /** The editor the Edit menu (Undo, Cut, Paste…) acts on, if the view has one. */
     activeEditor?: () => editor.IStandaloneCodeEditor | null;
 }
