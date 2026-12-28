@@ -3812,13 +3812,8 @@ fn build_app_menu(
 
             // Create menu item with unique ID
             let menu_id = format!("recent:{}", file_path);
-            let m_recent = MenuItem::with_id(
-                handle,
-                &menu_id,
-                menu_label(file_name),
-                true,
-                None::<&str>,
-            )?;
+            let m_recent =
+                MenuItem::with_id(handle, &menu_id, menu_label(file_name), true, None::<&str>)?;
             recent_menu.append(&m_recent)?;
         }
 
