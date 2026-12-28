@@ -529,12 +529,18 @@ export function LogViewer({ path, visible, fontFamily, fontSize, onRegisterComma
         return () => body.removeEventListener('beforecopy', enableCopy);
     }, [ready]);
 
-    // ─── Commands from the app (Find, Go to Line) ───────────────────────
+    const selectAllRows = () => setSelection({ anchor: 0, focus: Math.max(0, total - 1) });
+    const selectAllRowsRef = useRef(selectAllRows);
+    selectAllRowsRef.current = selectAllRows;
+
+    // ─── Commands from the app (Find, Go to Line, Select All) ───────────
     useEffect(() => {
         if (!visible) return;
         onRegisterCommands({
             find: () => { findInputRef.current?.focus(); findInputRef.current?.select(); },
             goToLine: () => { goToInputRef.current?.focus(); goToInputRef.current?.select(); },
+            // Focus the lines too, so a Copy straight after takes them.
+            selectAll: () => { bodyRef.current?.focus(); selectAllRowsRef.current(); },
         });
         return () => onRegisterCommands(null);
     }, [visible, onRegisterCommands]);
@@ -576,7 +582,7 @@ export function LogViewer({ path, visible, fontFamily, fontSize, onRegisterComma
         else if (event.key === 'PageUp') moveSelection(focus - viewportRows + 1, event.shiftKey);
         else if (event.key === 'Home') moveSelection(0, event.shiftKey);
         else if (event.key === 'End') moveSelection(total - 1, event.shiftKey);
-        else if (mod && event.key.toLowerCase() === 'a') setSelection({ anchor: 0, focus: Math.max(0, total - 1) });
+        else if (mod && event.key.toLowerCase() === 'a') selectAllRows();
         else if (event.key === 'F2' && mod) {
             const line = showFiltered ? rowLine(focus)?.number : focus;
             if (line !== undefined) toggleBookmark(line);

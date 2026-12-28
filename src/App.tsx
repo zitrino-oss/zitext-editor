@@ -41,7 +41,7 @@ import { MIN_FONT_SIZE, FONT_SIZE_STEP, MAX_FONT_SIZE } from './constants';
 import type { editor } from 'monaco-editor';
 import {
     copySelection, cutSelection, formatDocument, pasteFromClipboard,
-    redo, selectAll, toggleLineComment, undo,
+    redo, selectAll, selectAllInFocusedField, toggleLineComment, undo,
 } from './utils/editorCommands';
 import monaco, { ZITEXT_THEME, defineEditorTheme } from './monaco-config';
 import { getModelForTab, modelUriForTab, syncKeptModel } from './utils/editorModels';
@@ -111,6 +111,7 @@ interface HandlersRef {
     handleCloseTab: (id: string) => void;
     handleFind: () => void;
     handleReplace: () => void;
+    handleSelectAll: () => void;
     handleRevertFile: () => Promise<void>;
     handleToggleTheme: () => void;
     handleToggleWordWrap: () => void;
@@ -820,7 +821,8 @@ function App() {
     }, [focusedTab, togglePreview]);
 
     // ─── Edit menu commands (Windows/Linux) ─────────────────────────────────
-    // macOS gets these from the native menubar's PredefinedMenuItems; the in-app
+    // macOS gets these from the native menubar's PredefinedMenuItems (except
+    // Select All, see routeSelectAll); the in-app
     // <MenuBar> has no equivalent, so drive the focused editor directly. Clipboard
     // work goes through utils/editorCommands for the WebView2 reasons noted there.
 
@@ -1290,6 +1292,17 @@ function App() {
     const routeFind = () => { if (shownLogView) runViewCommand('find'); else handleFind(); };
     const routeReplace = () => { if (shownLogView) runViewCommand('find'); else handleReplace(); };
     const openGoToLine = () => { if (shownLogView) runViewCommand('goToLine'); else setGoToLineModalOpen(true); };
+    // The macOS menu's Select All, which also receives Cmd+A when the page
+    // doesn't handle the key (in a text field, for example).
+    const routeSelectAll = () => {
+        if (selectAllInFocusedField()) return;
+        // A dialog is open: leave the document behind it alone.
+        const dialogOpen = document.querySelector('.modal-overlay, .cp-overlay') !== null;
+        if (!dialogOpen && shownLogView) runViewCommand('selectAll');
+        else if (!dialogOpen && getActiveEditor()?.getModel()) handleSelectAll();
+        // No editor (Markdown preview): what the system menu item does.
+        else document.execCommand('selectAll');
+    };
     const routeSave = () => {
         if (shownView) runViewCommand('save');
         else if (focusedTabId) void handleSave(focusedTabId);
@@ -1319,6 +1332,7 @@ function App() {
         handleCloseTab,
         handleFind: routeFind,
         handleReplace: routeReplace,
+        handleSelectAll: routeSelectAll,
         handleRevertFile,
         handleToggleTheme,
         handleToggleWordWrap,
@@ -1520,6 +1534,7 @@ function App() {
             });
             await l('menu-find', () => handlersRef.current?.handleFind());
             await l('menu-replace', () => handlersRef.current?.handleReplace());
+            await l('menu-select_all', () => handlersRef.current?.handleSelectAll());
             await l('menu-find_in_files', () => setShowFindInFiles(v => !v));
             await l('menu-goto', () => handlersRef.current?.openGoToLine());
             await l('menu-open_large_file', () => { void handlersRef.current?.openLogView(); });

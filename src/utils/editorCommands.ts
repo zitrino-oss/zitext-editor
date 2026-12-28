@@ -160,6 +160,20 @@ export function selectAll(ed: editor.ICodeEditor): void {
     ed.focus();
 }
 
+/**
+ * Select the text of the focused text field (Find box, a dialog's input…).
+ * False when focus is elsewhere, including Monaco's own hidden textarea, which
+ * stands for the document rather than being a field.
+ */
+export function selectAllInFocusedField(): boolean {
+    const field = document.activeElement;
+    const isField = field instanceof HTMLInputElement
+        || (field instanceof HTMLTextAreaElement && !field.closest('.monaco-editor'));
+    if (!isField) return false;
+    field.select();
+    return true;
+}
+
 // Undo/redo go through trigger() rather than model.undo() so Monaco also
 // restores the cursor and selection, not just the text.
 export function undo(ed: editor.ICodeEditor): void {

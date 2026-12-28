@@ -115,7 +115,7 @@ async function render() {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
-    const commands = { current: null as null | { find?: () => void; goToLine?: () => void } };
+    const commands = { current: null as null | { find?: () => void; goToLine?: () => void; selectAll?: () => void } };
     act(() => root.render(
         <LogViewer path="/logs/app.log" visible fontFamily="monospace" fontSize={14} onRegisterCommands={c => { commands.current = c; }} />,
     ));
@@ -301,6 +301,15 @@ describe('Large File / Log viewer', () => {
         press(input(host, 'Filter text'), 'Enter');
         await flush();
         expect(host.textContent).toContain('Narrow the filter');
+    });
+
+    it('selects every line from the Select All menu command', async () => {
+        const { host, commands } = await render();
+        act(() => commands.current!.selectAll!());
+        expect(document.activeElement).toBe(host.querySelector('.log-body'));
+        const rows = host.querySelectorAll('.log-row');
+        expect(rows.length).toBeGreaterThan(1);
+        expect(host.querySelectorAll('.log-row.selected')).toHaveLength(rows.length);
     });
 
     it('refuses to copy a huge selection before reading any of it', async () => {
