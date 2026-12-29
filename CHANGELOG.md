@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-29
+
+### Added
+- ZITEXT opens the files of your last session again after a normal quit: the same tabs in the same order, with their cursor and scroll position and pinned tabs. It is on by default; **Settings → Files → Reopen files from last time** turns it off. Quitting still asks about unsaved changes and untitled documents, and after a crash ZITEXT still asks before it restores anything. (#163)
+- UTF-16 files that start with a byte-order mark (little or big endian) can be opened, edited and searched with **Find in Files**. Saving keeps the encoding and the mark. (#156)
+- When there are more tabs than fit in the window, arrows and a **List All Tabs** menu appear next to them. The mouse wheel scrolls the tabs, and the active tab always stays in view.
+- Support for the macOS App Sandbox, in preparation for a Mac App Store version. The downloads from zitext.com and GitHub don't run in the sandbox. (#163)
+- Installers come with a build provenance attestation, which proves that this project's release workflow built them. SECURITY.md explains how to check a download. (#162)
+
+### Changed
+- After a crash, the question whether to restore the last session names the files it would open. (#162)
+- Links in the Markdown preview: **Cancel** is now the first button of the question, and email links show every recipient. Unusual links that could hide where they lead are refused. (#162)
+- Very large Markdown documents (more than about 60,000 elements) are no longer shown in the preview, because they could freeze the window. They can still be edited. (#162)
+- Large File and Log viewer: with a complex regular expression, **Find** looks only at the first 64 KB of a line. (#162)
+- Web addresses in the editor are no longer underlined as links. Clicking them never opened anything. (#162)
+
+### Fixed
+- **Reload** and **Revert File** while a tab showed its Markdown preview left the old text in the editor behind it, and the next edit put that old text back over the newer file. (#162)
+- macOS: **File → Recent Files** and your own keyboard shortcuts were missing from the menu until a file was opened. (#163)
+- macOS: **Edit → Select All** didn't select the whole document. It also works in the Large File and Log viewer now. (#169)
+- macOS: the "&" was missing from **Edit → Find & Replace** and from file names in **File → Recent Files**. (#169)
+- Recovered text could be lost if ZITEXT was closed while a late **Restore** was still opening files, or if the window crashed after you chose **Skip**. (#163)
+- Several files opened together (from the file manager or the command line) keep their order.
+- When a file can't be replaced and has to be overwritten in place, ZITEXT first keeps a copy of the old content, so an interrupted save can't lose it. (#162)
+- A save notices when another program changes or replaces the file at the last moment, and reports a conflict instead of overwriting it. (#162)
+- **Find** and **Mark** with a slow regular expression no longer freeze the window after the text was edited. (#162)
+- **Format XML** keeps the DOCTYPE, and white space that is the whole content of an element. (#162)
+- Large File and Log viewer: a filter on a large file could stay on "filtering…" and never show the matching lines. (#164)
+- Large File and Log viewer: searches and exports can be cancelled inside a single very long line. (#162)
+
+### Security
+- Windows: a link or path in a document can no longer make ZITEXT contact a network server you haven't opened anything from. (#162)
+- Saving can't be redirected to another place by swapping a folder for a link, and the saved file keeps the owner, permissions and access list of the old one. (#162)
+- Remembered files and folders that now lead somewhere else through a link have to be opened again with **File → Open**. (#162)
+- Updated DOMPurify, which cleans the **Markdown preview**, to 3.5.1, and serde_json, url and cookie to releases that fix their published security advisories.
+- Updated build tools (Vite, cross-spawn) to releases that fix their published security advisories. These tools are used to build ZITEXT and are not part of the installed app.
+- The release workflow builds the installers without access to the signing keys, and only from commits that passed all checks. (#162)
+
+### Dependencies
+- Updated Tauri 2.13.1 and its dialog and file-system plugins, the Markdown renderer marked 18.4.2, and other minor Rust and npm dependencies.
+
 ## [2.2.3] - 2026-11-17
 
 ### Fixed
@@ -264,7 +305,9 @@ Initial public release baseline. Highlights:
 - Light/dark themes that follow the OS theme on first launch
 - Update notifications with one-click download from the website
 
-[Unreleased]: https://github.com/zitrino-oss/zitext-editor/compare/v2.2.2...HEAD
+[Unreleased]: https://github.com/zitrino-oss/zitext-editor/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/zitrino-oss/zitext-editor/compare/v2.2.3...v2.3.0
+[2.2.3]: https://github.com/zitrino-oss/zitext-editor/compare/v2.2.2...v2.2.3
 [2.2.2]: https://github.com/zitrino-oss/zitext-editor/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/zitrino-oss/zitext-editor/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/zitrino-oss/zitext-editor/compare/v2.1.5...v2.2.0
